@@ -23,6 +23,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 COPY package.json ./
 COPY prisma ./prisma
+COPY docker-entrypoint.sh ./
 COPY --from=build /usr/src/app/node_modules ./node_modules
 COPY --from=build /usr/src/app/dist ./dist
 
@@ -31,4 +32,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
   CMD ["node", "-e", "fetch('http://localhost:' + process.env.PORT + '/healthz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "dist/index.js"]
+CMD ["sh", "./docker-entrypoint.sh"]
