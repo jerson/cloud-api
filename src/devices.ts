@@ -1,4 +1,3 @@
-import * as jose from "jose";
 import { prisma } from "./db";
 import express from "express";
 import {
@@ -8,7 +7,7 @@ import {
   UnprocessableEntityError,
 } from "./errors";
 import * as crypto from "crypto";
-import { verifySession } from "./auth";
+import { authenticated } from "./auth";
 import { activeConnections } from "./webrtc-signaling";
 import { effectiveSku } from "./skus";
 
@@ -26,42 +25,34 @@ function liveDeviceState(id: string) {
     sku: conn ? effectiveSku(conn.sku) : null,
   };
 }
+import { getSessionUser } from "./session";
 
 export const List = async (req: express.Request, res: express.Response) => {
-  const idToken = req.session?.id_token;
-  const { iss, sub } = jose.decodeJwt(idToken);
+  const sessionUser = getSessionUser(req);
+  const devices = await prisma.device.findMany({
+    where: { userId: sessionUser.userId },
+    select: { id: true, name: true, lastSeen: true },
+  });
 
-  // Authorization server’s identifier for the user
-  const isGoogle = iss === "https://accounts.google.com";
-  if (isGoogle) {
-    const devices = await prisma.device.findMany({
-      where: { user: { googleId: sub } },
-      select: { id: true, name: true, lastSeen: true },
-    });
-
-    return res.json({
-      devices: devices.map(device => ({
-        ...device,
-        ...liveDeviceState(device.id),
-      })),
-    });
-  } else {
-    throw new BadRequestError("Token is not from Google");
-  }
+  return res.json({
+    devices: devices.map(device => ({
+      ...device,
+      ...liveDeviceState(device.id),
+    })),
+  });
 };
 
 export const Retrieve = async (
   req: express.Request<{ id: string }>,
   res: express.Response
 ) => {
-  const idToken = req.session?.id_token;
-  const { sub } = jose.decodeJwt(idToken);
+  const sessionUser = getSessionUser(req);
   const { id } = req.params;
   if (!id) throw new UnprocessableEntityError("Missing device id in params");
 
   const device = await prisma.device.findUnique({
-    where: { id, user: { googleId: sub } },
-    select: { id: true, name: true, user: { select: { googleId: true } } },
+    where: { id, userId: sessionUser.userId },
+    select: { id: true, name: true, user: { select: { email: true } } },
   });
 
   if (!device) throw new NotFoundError("Device not found");
@@ -72,9 +63,7 @@ export const Update = async (
   req: express.Request<{ id: string }>,
   res: express.Response
 ) => {
-  const idToken = req.session?.id_token;
-  const { sub } = jose.decodeJwt(idToken);
-  if (!sub) throw new UnauthorizedError("Missing sub in token");
+  const sessionUser = getSessionUser(req);
 
   const { id } = req.params;
   if (!id) throw new UnprocessableEntityError("Missing device id in params");
@@ -83,7 +72,7 @@ export const Update = async (
   if (!name) throw new UnprocessableEntityError("Missing name in body");
 
   const device = await prisma.device.update({
-    where: { id, user: { googleId: sub } },
+    where: { id, userId: sessionUser.userId },
     data: { name },
     select: { id: true },
   });
@@ -124,14 +113,23 @@ export const Delete = async (
     return res.status(204).send();
   }
 
-  // Without a device token, only a signed-in owner may delete the device
-  const { sub } = await verifySession(req);
-  if (!sub) throw new UnauthorizedError("Missing sub in token");
+  // If the user doesn't have a secret token, we check their session cookie
+  try {
+    await new Promise<void>(resolve => {
+      authenticated(req, res, () => {
+        resolve();
+      });
+    });
+  } catch (error) {
+    throw new BadRequestError("Unauthorized");
+  }
+
+  const sessionUser = getSessionUser(req);
 
   const { id } = req.params;
   if (!id) throw new UnprocessableEntityError("Missing device id in params");
 
-  await prisma.device.delete({ where: { id, user: { googleId: sub } } });
+  await prisma.device.delete({ where: { id, userId: sessionUser.userId } });
 
   // We just removed the device, so we should close any running open socket connections
   const conn = activeConnections.get(id);
