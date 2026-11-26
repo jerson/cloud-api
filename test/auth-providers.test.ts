@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { parseAuthProviders, validateAuthProviderEnv } from "../src/auth-providers";
 
 describe("parseAuthProviders", () => {
-  it("parses both providers", () => {
-    expect(parseAuthProviders("google,pocketbase")).toEqual(["google", "pocketbase"]);
+  it("normalizes and deduplicates the built-in Google provider", () => {
+    expect(parseAuthProviders(" Google,google ")).toEqual(["google"]);
   });
 
   it("defaults to google", () => {
@@ -12,6 +12,9 @@ describe("parseAuthProviders", () => {
 
   it("rejects unsupported providers", () => {
     expect(() => parseAuthProviders("github")).toThrow("Unsupported auth provider");
+    expect(() => parseAuthProviders("pocketbase", true)).toThrow(
+      "Unsupported auth provider: pocketbase",
+    );
   });
 });
 
@@ -25,18 +28,13 @@ describe("validateAuthProviderEnv", () => {
     ).not.toThrow();
   });
 
-  it("requires pocketbase env for pocketbase deployments", () => {
-    expect(() =>
-      validateAuthProviderEnv(["pocketbase"], {
-        POCKETBASE_URL: "https://pb.example.com",
-        POCKETBASE_AUTH_COLLECTION: "users",
-      } as NodeJS.ProcessEnv),
-    ).not.toThrow();
+  it("does not require Google credentials for OIDC-only deployments", () => {
+    expect(() => validateAuthProviderEnv([], {} as NodeJS.ProcessEnv)).not.toThrow();
   });
 
   it("fails when enabled provider env is missing", () => {
-    expect(() =>
-      validateAuthProviderEnv(["pocketbase"], {} as NodeJS.ProcessEnv),
-    ).toThrow("POCKETBASE_URL and POCKETBASE_AUTH_COLLECTION");
+    expect(() => validateAuthProviderEnv(["google"], {} as NodeJS.ProcessEnv)).toThrow(
+      "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET",
+    );
   });
 });

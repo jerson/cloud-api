@@ -3,6 +3,26 @@ import { describe, expect, it, vi } from "vitest";
 
 import { bearerToken } from "../src/auth";
 import { UnauthorizedError } from "../src/errors";
+import { getSessionUser } from "../src/session";
+
+describe("session provider compatibility", () => {
+  const request = (provider: string) =>
+    ({
+      session: {
+        userId: "1",
+        provider,
+        providerUserId: "subject",
+        email: "user@example.com",
+      },
+    }) as unknown as Request;
+
+  it("requires old PocketBase sessions to sign in again", () => {
+    expect(() => getSessionUser(request("pocketbase"))).toThrow(UnauthorizedError);
+  });
+  it.each(["google", "oidc:https://id.example.com"])("retains %s sessions", provider => {
+    expect(getSessionUser(request(provider)).provider).toBe(provider);
+  });
+});
 
 describe("bearerToken", () => {
   const guard = bearerToken("release-sync-secret");
@@ -12,14 +32,15 @@ describe("bearerToken", () => {
     return { headers: { authorization } } as unknown as Request;
   }
 
-  it.each(["Bearer release-sync-secret", "bearer release-sync-secret", "BEARER  release-sync-secret"])(
-    "calls next for %j",
-    authorization => {
-      const next = vi.fn();
-      guard(request(authorization), res, next);
-      expect(next).toHaveBeenCalledOnce();
-    },
-  );
+  it.each([
+    "Bearer release-sync-secret",
+    "bearer release-sync-secret",
+    "BEARER  release-sync-secret",
+  ])("calls next for %j", authorization => {
+    const next = vi.fn();
+    guard(request(authorization), res, next);
+    expect(next).toHaveBeenCalledOnce();
+  });
 
   it.each([
     ["no header", undefined],

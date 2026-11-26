@@ -1,0 +1,20 @@
+[
+  {
+    "key": "authentik",
+    "label": "Authentik",
+    "icon": "authentik",
+    "issuer": "https://id.example.com/application/o/jetkvm/",
+    "clientId": "replace-with-jetkvm-client-id",
+    "clientSecretEnv": "JETKVM_AUTHENTIK_CLIENT_SECRET",
+    "requireVerifiedEmail": false
+  },
+  {
+    "key": "sso",
+    "label": "SSO",
+    "issuer": "https://auth.example.com",
+    "clientId": "jetkvm",
+    "clientSecretEnv": "JETKVM_OIDC_CLIENT_SECRET",
+    "requireVerifiedEmail": true,
+    "icon": "https://auth.example.com/provider-logo.svg"
+  }
+]

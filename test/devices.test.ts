@@ -20,7 +20,7 @@ const DEVICE_ID = "devices-test-device";
 const TEMP_TOKEN = "devices-test-temp-token";
 
 let userId: bigint;
-let provider: "google" | "pocketbase";
+let provider: "google" | "oidc:https://id.example.test";
 
 function tokenRequest(body: Record<string, unknown>): Request {
   return { body } as unknown as Request;
@@ -52,7 +52,7 @@ function mockResponse(): Response & { _json: any } {
   return res as unknown as Response & { _json: any };
 }
 
-describe.each(["google", "pocketbase"] as const)(
+describe.each(["google", "oidc:https://id.example.test"] as const)(
   "device live state with %s",
   authProvider => {
     beforeEach(async () => {

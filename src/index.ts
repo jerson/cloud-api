@@ -14,9 +14,10 @@ import { prisma } from "./db";
 import { baseUrl, bucketName, s3Client } from "./s3";
 import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
 import { initializeWebRTCSignaling } from "./webrtc-signaling";
-import { validateAuthProviderEnv } from "./auth-providers";
+import { AUTH_PROVIDERS, validateAuthProviderEnv } from "./auth-providers";
+import { publicOIDCProviders, validateOIDCProviderEnv } from "./oidc-config";
+import { createOIDCAuth } from "./providers/oidc";
 import * as GoogleAuth from "./providers/google";
-import * as PocketBaseAuth from "./providers/pocketbase";
 import { getSessionUser } from "./session";
 
 declare global {
@@ -29,11 +30,10 @@ declare global {
       APP_HOSTNAME: string;
       COOKIE_SECRET: string;
       AUTH_PROVIDERS?: string;
+      OIDC_PROVIDERS_FILE?: string;
 
       GOOGLE_CLIENT_ID?: string;
       GOOGLE_CLIENT_SECRET?: string;
-      POCKETBASE_URL?: string;
-      POCKETBASE_AUTH_COLLECTION?: string;
 
       // We use Cloudflare STUN & TURN server for cloud users
       CLOUDFLARE_TURN_ID: string;
@@ -60,6 +60,7 @@ declare global {
 
 const PORT = process.env.PORT || 3000;
 validateAuthProviderEnv();
+validateOIDCProviderEnv();
 
 const app = express();
 app.use(helmet());
@@ -149,8 +150,14 @@ app.post(
   Webrtc.CreateTurnActivity,
 );
 
+const oidcAuth = createOIDCAuth();
+app.get("/auth/providers", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  return res.json({ providers: AUTH_PROVIDERS, oidc: publicOIDCProviders() });
+});
+app.post("/auth/oidc/:provider/start", oidcAuth.start);
+app.get("/auth/oidc/:provider/callback", oidcAuth.callback);
 app.post("/oidc/google", GoogleAuth.Google);
-app.post("/auth/pocketbase", PocketBaseAuth.PocketBaseLogin);
 app.get("/oidc/callback_o", GoogleAuth.Callback);
 app.get("/oidc/callback", (req, res) => {
   /*
