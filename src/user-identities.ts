@@ -1,6 +1,7 @@
 import { prisma } from "./db";
 import { AuthProvider } from "./auth-providers";
 import { normalizeEmail } from "./email";
+import { ConflictError } from "./errors";
 
 interface UpsertIdentityInput {
   provider: AuthProvider;
@@ -51,6 +52,19 @@ export const upsertUserIdentity = async ({
         where: { id: user.id },
         data: { picture },
       });
+    }
+
+    if (provider.startsWith("oidc:")) {
+      // Serialize first-time linking for this account, including two subjects
+      // returning concurrently from the same issuer.
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
+      const linked = await tx.userIdentity.findFirst({ where: { provider, userId: user.id } });
+      if (linked) {
+        if (linked.providerUserId !== providerUserId) {
+          throw new ConflictError("Account is already linked to another identity from this issuer", "identity_conflict");
+        }
+        return { user, providerIdentity: linked };
+      }
     }
 
     const providerIdentity = await tx.userIdentity.create({

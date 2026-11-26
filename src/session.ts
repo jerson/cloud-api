@@ -37,6 +37,9 @@ export const getSessionUser = (req: express.Request): SessionUser => {
   if (!userIdRaw || !provider || !providerUserId || !email) {
     throw new UnauthorizedError();
   }
+  if (provider !== "google" && !provider.startsWith("oidc:")) {
+    throw new UnauthorizedError("Sign in again using a supported provider");
+  }
 
   return {
     userId: BigInt(userIdRaw),
