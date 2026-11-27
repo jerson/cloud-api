@@ -19,9 +19,12 @@ describe("session provider compatibility", () => {
   it("requires old PocketBase sessions to sign in again", () => {
     expect(() => getSessionUser(request("pocketbase"))).toThrow(UnauthorizedError);
   });
-  it.each(["google", "oidc:https://id.example.com"])("retains %s sessions", provider => {
-    expect(getSessionUser(request(provider)).provider).toBe(provider);
-  });
+  it.each(["google", "oidc:https://id.example.com"])(
+    "requires legacy %s profile cookies to sign in again",
+    provider => {
+      expect(() => getSessionUser(request(provider))).toThrow(UnauthorizedError);
+    },
+  );
 });
 
 describe("bearerToken", () => {

@@ -10,9 +10,9 @@ export async function completeCloudLogin(
   user: SessionUser,
   deviceId?: string,
   returnTo = `${process.env.APP_HOSTNAME}/devices`,
+  login?: { previousSessionId?: string },
 ) {
-  req.session = {};
-  setSessionUser(req, user);
+  await setSessionUser(req, user, login);
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Referrer-Policy", "no-referrer");
   if (!deviceId) return res.redirect(returnTo);

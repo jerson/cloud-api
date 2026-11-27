@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
 
 import { testPrisma } from "./setup";
+import { authenticateSession, setSessionUser } from "../src/session";
 
 // webrtc-signaling pulls in src/index.ts (the listening server). Devices only
 // need the connection map, so stub the module with an empty one.
@@ -26,16 +27,16 @@ function tokenRequest(body: Record<string, unknown>): Request {
   return { body } as unknown as Request;
 }
 
-function sessionRequest(params: Record<string, string> = {}): Request {
-  return {
-    params,
-    session: {
-      userId: userId.toString(),
-      provider,
-      providerUserId: GOOGLE_ID,
-      email: "devices-test@example.com",
-    },
-  } as unknown as Request;
+async function sessionRequest(params: Record<string, string> = {}): Promise<Request> {
+  const req = { params, session: {} } as unknown as Request;
+  await setSessionUser(req, {
+    userId,
+    provider,
+    providerUserId: GOOGLE_ID,
+    email: "devices-test@example.com",
+  });
+  await authenticateSession(req);
+  return req;
 }
 
 function mockResponse(): Response & { _json: any } {
@@ -95,7 +96,7 @@ describe.each(["google", "oidc:https://id.example.test"] as const)(
       });
       vi.stubGlobal("fetch", fetchMock);
       const res = mockResponse();
-      await CreateIceCredentials(sessionRequest(), res);
+      await CreateIceCredentials(await sessionRequest(), res);
       expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
         ttl: 3600,
         customIdentifier: userId.toString(),
@@ -116,7 +117,7 @@ describe.each(["google", "oidc:https://id.example.test"] as const)(
 
     it("reports no version or SKU for an offline device", async () => {
       const res = mockResponse();
-      await Retrieve(sessionRequest({ id: DEVICE_ID }), res);
+      await Retrieve(await sessionRequest({ id: DEVICE_ID }), res);
 
       expect(res._json.device).toMatchObject({
         id: DEVICE_ID,
@@ -135,7 +136,7 @@ describe.each(["google", "oidc:https://id.example.test"] as const)(
       });
 
       const res = mockResponse();
-      await Retrieve(sessionRequest({ id: DEVICE_ID }), res);
+      await Retrieve(await sessionRequest({ id: DEVICE_ID }), res);
 
       expect(res._json.device).toMatchObject({
         online: true,
@@ -153,7 +154,7 @@ describe.each(["google", "oidc:https://id.example.test"] as const)(
       });
 
       const res = mockResponse();
-      await Retrieve(sessionRequest({ id: DEVICE_ID }), res);
+      await Retrieve(await sessionRequest({ id: DEVICE_ID }), res);
 
       expect(res._json.device).toMatchObject({
         sku: "jetkvm-mini-ethernet",
@@ -171,7 +172,7 @@ describe.each(["google", "oidc:https://id.example.test"] as const)(
       });
 
       const res = mockResponse();
-      await List(sessionRequest(), res);
+      await List(await sessionRequest(), res);
 
       expect(res._json.devices).toEqual([
         expect.objectContaining({

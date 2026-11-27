@@ -20,6 +20,7 @@ model User {
   device     Device[]
   Activity   TurnActivity[]
   identities UserIdentity[]
+  sessions CloudSession[]
 }
 
 model UserIdentity {
@@ -75,4 +76,22 @@ model ReleaseArtifact {
   compatibleSkus String[]
 
   @@unique([releaseId, url])
+}
+
+
+model CloudSession {
+  id String @id @db.VarChar(64)
+  userId BigInt
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider String
+  providerUserId String
+  oidcProviderKey String?
+  oidcClientId String?
+  providerToken String?
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  revokedAt DateTime?
+
+  @@index([userId])
+  @@index([expiresAt])
 }

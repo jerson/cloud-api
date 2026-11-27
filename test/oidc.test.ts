@@ -15,7 +15,7 @@ import {
 } from "vitest";
 import { createOIDCAuth, oidcReturnTo } from "../src/providers/oidc";
 import { parseOIDCProviders, publicOIDCProviders } from "../src/oidc-config";
-import { getSessionUser } from "../src/session";
+import { authenticateSession, getSessionUser } from "../src/session";
 import { prisma } from "../src/db";
 import { HttpError } from "../src/errors";
 import * as authModule from "../src/auth";
@@ -35,6 +35,14 @@ const codes = new Map<string, URLSearchParams>();
 const suffix = randomUUID();
 const email = `user-${suffix}@oidc.test`;
 let auth: ReturnType<typeof createOIDCAuth>;
+let userInfoMode = "normal";
+let logoutMode = "normal";
+let userInfoClaims: Record<string, unknown> | undefined;
+let includeIDProfile = false;
+let tokenType: unknown = "Bearer";
+let userInfoRequests = 0;
+let redirectRequests = 0;
+const accessTokens = new Map<string, Record<string, unknown>>();
 let signingAlgorithm = "RS256";
 const errors: ErrorRequestHandler = (error, _req, res, _next) => {
   res
@@ -42,13 +50,19 @@ const errors: ErrorRequestHandler = (error, _req, res, _next) => {
     .json({ message: error.message });
 };
 
-async function start(key = "sso", body: Record<string, string> = {}, origin?: string) {
+async function start(
+  key = "sso",
+  body: Record<string, string> = {},
+  origin?: string,
+  sessionCookie?: string,
+) {
   const response = await fetch(`${base}/auth/oidc/${key}/start`, {
     method: "POST",
     redirect: "manual",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Origin: origin ?? base,
+      ...(sessionCookie ? { Cookie: sessionCookie } : {}),
     },
     body: new URLSearchParams(body),
   });
@@ -90,9 +104,26 @@ beforeAll(async () => {
   app.use(express.json());
   app.use(express.urlencoded({ extended: false }));
   app.use(cookieSession({ keys: ["disposable-test-key"], sameSite: "strict" }));
-  app.get("/issuer/.well-known/openid-configuration", (_req, res) =>
-    res.json({
+  app.get("/issuer/.well-known/openid-configuration", (_req, res) => {
+    if (logoutMode === "unavailable") return res.sendStatus(503);
+    return res.json({
+      ...(userInfoMode === "legacy"
+        ? {}
+        : {
+            userinfo_endpoint:
+              userInfoMode === "insecure"
+                ? "http://userinfo.invalid.test/"
+                : `${base}/userinfo`,
+          }),
       issuer,
+      ...(logoutMode === "missing"
+        ? {}
+        : {
+            end_session_endpoint:
+              logoutMode === "insecure"
+                ? "http://logout.invalid.test/"
+                : `${base}/provider-logout`,
+          }),
       authorization_endpoint: `${base}/authorize`,
       token_endpoint: `${base}/token`,
       jwks_uri: `${base}/jwks`,
@@ -100,8 +131,8 @@ beforeAll(async () => {
       subject_types_supported: ["public"],
       id_token_signing_alg_values_supported: [signingAlgorithm],
       token_endpoint_auth_methods_supported: ["client_secret_basic"],
-    }),
-  );
+    });
+  });
   app.get("/jwks", (_req, res) => res.json({ keys: [jwk, edJWK] }));
   app.get("/authorize", (req, res) => {
     const params = new URL(`${base}${req.url}`).searchParams;
@@ -125,7 +156,7 @@ beforeAll(async () => {
       return res.status(400).json({ error: "invalid_grant" });
     }
     const token = await new SignJWT({
-      ...claims,
+      ...(includeIDProfile || userInfoMode === "legacy" ? claims : {}),
       sub: params.get("test-subject") ?? claims.sub,
       nonce: overrides.nonce ?? params.get("nonce"),
     })
@@ -144,18 +175,73 @@ beforeAll(async () => {
             ? edSigning.privateKey
             : signing.privateKey,
       );
+    const access = randomUUID();
+    accessTokens.set(access, {
+      ...claims,
+      sub: params.get("test-subject") ?? claims.sub,
+    });
     return res.json({
-      access_token: "unused",
-      token_type: "Bearer",
+      access_token: access,
+      token_type: tokenType,
       id_token: token,
       expires_in: 300,
     });
   });
+  app.get("/userinfo", (req, res) => {
+    userInfoRequests++;
+    const token = req.get("authorization")?.replace(/^Bearer /, "");
+    const info = token && accessTokens.get(token);
+    if (!info || req.get("authorization") !== `Bearer ${token}`)
+      return res.sendStatus(401);
+    if (userInfoMode === "unavailable") return res.sendStatus(503);
+    if (userInfoMode === "redirect")
+      return res.redirect(`${base}/userinfo-redirect-target`);
+    if (userInfoMode === "oversized")
+      return res.json({ ...info, padding: "x".repeat(128 * 1024) });
+    if (userInfoMode === "malformed") return res.type("json").send("{");
+    if (userInfoMode === "mismatch")
+      return res.json({ ...info, sub: "different-subject" });
+    return res.json(userInfoClaims ?? info);
+  });
+  app.get("/userinfo-redirect-target", (_req, res) => {
+    redirectRequests++;
+    res.sendStatus(500);
+  });
   app.post("/auth/oidc/:provider/start", (req, res) => auth.start(req, res));
   app.get("/auth/oidc/:provider/callback", (req, res) => auth.callback(req, res));
-  app.get("/me", (req, res) => {
+  // Emulate a previously issued, signed local cookie with no new OIDC association.
+  app.post("/fixture/legacy-session", async (req, res) => {
+    const user = await authenticateSession(req);
+    req.session = {
+      userId: user.userId.toString(),
+      provider: user.provider,
+      providerUserId: user.providerUserId,
+      email: user.email,
+    };
+    return res.json({});
+  });
+  app.post("/logout", (req, res) => auth.logout(req, res));
+  app.get("/auth/oidc/logout-complete", (req, res) => auth.logoutCallback(req, res));
+  app.get("/provider-logout", (req, res) => {
+    if (req.query.client_id !== "jetkvm") return res.sendStatus(400);
+    if (!req.query.post_logout_redirect_uri) return res.send("Provider session ended");
+    if (
+      req.query.post_logout_redirect_uri !== `${base}/auth/oidc/logout-complete` ||
+      (logoutMode === "requires-hint" && !req.query.id_token_hint)
+    )
+      return res.sendStatus(400);
+    const target = new URL(req.query.post_logout_redirect_uri as string);
+    target.searchParams.set("state", req.query.state as string);
+    return res.redirect(target.href);
+  });
+  app.get("/me", async (req, res) => {
+    await authenticateSession(req);
     const user = getSessionUser(req);
-    res.json({ ...user, userId: user.userId.toString() });
+    res.json({
+      ...user,
+      userId: user.userId.toString(),
+      oidcLogoutProvider: await auth.logoutProvider(req),
+    });
   });
   app.use(errors);
   server = await new Promise<Server>(resolve => {
@@ -195,6 +281,13 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   signingAlgorithm = "RS256";
+  userInfoMode = "normal";
+  logoutMode = "normal";
+  userInfoClaims = undefined;
+  includeIDProfile = false;
+  tokenType = "Bearer";
+  userInfoRequests = 0;
+  redirectRequests = 0;
   claims = { sub: "subject-1", email, email_verified: true };
   overrides = {};
 });
@@ -237,6 +330,116 @@ describe("generic OIDC authorization-code login", () => {
     );
     try {
       expect((await finish(await start("sso-ed"))).status).toBe(302);
+    } finally {
+      auth = original;
+    }
+  });
+  it.each(["DPoP", "MAC", " Bearer", "Bearer ", undefined, null, 123])(
+    "rejects unsupported access token type %j before UserInfo",
+    async value => {
+      tokenType = value;
+      expect((await finish(await start())).status).toBe(401);
+      expect(userInfoRequests).toBe(0);
+    },
+  );
+  it("accepts Bearer token types case-insensitively", async () => {
+    tokenType = "bEaReR";
+    expect((await finish(await start())).status).toBe(302);
+    expect(userInfoRequests).toBe(1);
+  });
+  it("uses UserInfo profile when the verified ID token omits email", async () => {
+    expect((await finish(await start())).status).toBe(302);
+    expect(userInfoRequests).toBe(1);
+  });
+  it.each(["mismatch", "unavailable", "redirect", "oversized", "malformed"])(
+    "fails closed on UserInfo %s even with usable ID-token email",
+    async mode => {
+      includeIDProfile = true;
+      userInfoMode = mode;
+      claims.email = `userinfo-${mode}-${suffix}@oidc.test`;
+      const result = await finish(await start());
+      expect(result.status).toBe(401);
+      expect(await prisma.user.count({ where: { email: claims.email as string } })).toBe(
+        0,
+      );
+      expect(redirectRequests).toBe(0);
+    },
+  );
+  it("does not borrow ID-token verification for a UserInfo email", async () => {
+    includeIDProfile = true;
+    userInfoClaims = { sub: "subject-1", email: `unverified-${suffix}@oidc.test` };
+    expect((await finish(await start())).status).toBe(401);
+    expect(
+      await prisma.user.count({ where: { email: userInfoClaims.email as string } }),
+    ).toBe(0);
+  });
+  it("uses UserInfo email as one authoritative profile source", async () => {
+    includeIDProfile = true;
+    const preferred = `userinfo-authority-${suffix}@oidc.test`;
+    claims.email = `id-only-${suffix}@oidc.test`;
+    userInfoClaims = { sub: "subject-1", email: preferred, email_verified: true };
+    const result = await finish(await start());
+    expect(result.status).toBe(302);
+    const cookie = result.headers
+      .getSetCookie()
+      .map(c => c.split(";")[0])
+      .join("; ");
+    const me = await fetch(`${base}/me`, { headers: { Cookie: cookie } });
+    expect(await me.json()).toMatchObject({
+      email: preferred,
+      providerUserId: "subject-1",
+    });
+    expect(await prisma.user.count({ where: { email: claims.email as string } })).toBe(0);
+  });
+  it("rejects non-loopback HTTP UserInfo endpoints", async () => {
+    userInfoMode = "insecure";
+    const original = auth;
+    auth = createOIDCAuth(
+      [
+        {
+          key: "insecure",
+          label: "Test",
+          issuer,
+          clientId: "jetkvm",
+          clientSecretEnv: "TEST_OIDC_SECRET",
+        },
+      ],
+      {
+        API_HOSTNAME: base,
+        APP_HOSTNAME: base,
+        TEST_OIDC_SECRET: "test-secret",
+        NODE_ENV: "development",
+      } as NodeJS.ProcessEnv,
+    );
+    try {
+      expect((await start("insecure")).response.status).toBe(500);
+    } finally {
+      auth = original;
+    }
+  });
+  it("retains verified ID-token profile support only when no UserInfo endpoint is advertised", async () => {
+    userInfoMode = "legacy";
+    const original = auth;
+    auth = createOIDCAuth(
+      [
+        {
+          key: "legacy",
+          label: "Test",
+          issuer,
+          clientId: "jetkvm",
+          clientSecretEnv: "TEST_OIDC_SECRET",
+        },
+      ],
+      {
+        API_HOSTNAME: base,
+        APP_HOSTNAME: base,
+        TEST_OIDC_SECRET: "test-secret",
+        NODE_ENV: "development",
+      } as NodeJS.ProcessEnv,
+    );
+    try {
+      expect((await finish(await start("legacy"))).status).toBe(302);
+      expect(userInfoRequests).toBe(0);
     } finally {
       auth = original;
     }
@@ -293,6 +496,7 @@ describe("generic OIDC authorization-code login", () => {
   ])("rejects invalid signed ID tokens %j", async invalid => {
     overrides = invalid;
     expect((await finish(await start())).status).toBe(401);
+    expect(userInfoRequests).toBe(0);
   });
   it("rejects unverified email by default", async () => {
     claims.email_verified = false;
@@ -443,5 +647,313 @@ describe("generic OIDC authorization-code login", () => {
     ).toBe(400);
     expect(() => oidcReturnTo("javascript:alert(1)", undefined, base)).toThrow();
     expect(() => oidcReturnTo("//evil.example.com/adopt", undefined, base)).toThrow();
+  });
+});
+
+const responseCookies = (response: Response) =>
+  response.headers
+    .getSetCookie()
+    .map(c => c.split(";")[0])
+    .join("; ");
+const logoutRequest = (cookie: string, body: object = {}, origin = base) =>
+  fetch(`${base}/logout`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { Origin: origin, Cookie: cookie, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+const freshLogoutAuth = (key: string, logoutReturn = true) =>
+  createOIDCAuth(
+    [
+      {
+        key,
+        logoutReturn,
+        label: "Example SSO",
+        issuer,
+        clientId: "jetkvm",
+        clientSecretEnv: "TEST_OIDC_SECRET",
+      },
+    ],
+    {
+      API_HOSTNAME: base,
+      APP_HOSTNAME: base,
+      TEST_OIDC_SECRET: "test-secret",
+      NODE_ENV: "development",
+    } as NodeJS.ProcessEnv,
+  );
+
+describe("explicit RP-initiated logout", () => {
+  it("keeps ordinary local logout local and does not contact a provider", async () => {
+    const login = await finish(await start());
+    const response = await logoutRequest(responseCookies(login));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ message: "Logged out" });
+    expect(response.headers.getSetCookie().join(";")).toContain("session=;");
+  });
+  it("keeps previously issued cookies without provider association local-only", async () => {
+    const signed = responseCookies(await finish(await start()));
+    const legacy = await fetch(`${base}/fixture/legacy-session`, {
+      method: "POST",
+      headers: { Cookie: signed },
+    });
+    const cookie = responseCookies(legacy);
+    const me = await fetch(`${base}/me`, { headers: { Cookie: cookie } });
+    expect(me.status).toBe(401);
+    expect(await (await logoutRequest(cookie, { providerLogout: true })).json()).toEqual({
+      message: "Logged out",
+    });
+  });
+  it("clears local login before returning a browser-bound provider logout URL", async () => {
+    const login = await finish(await start());
+    const cookie = responseCookies(login);
+    const me = await fetch(`${base}/me`, { headers: { Cookie: cookie } });
+    expect((await me.json()).oidcLogoutProvider).toBe("SSO");
+    const response = await logoutRequest(cookie, { providerLogout: true });
+    expect(response.status).toBe(200);
+    expect(response.headers.getSetCookie().join(";")).toContain("session=;");
+    expect(response.headers.getSetCookie().join(";")).toContain("SameSite=Lax");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const url = new URL((await response.json()).redirectTo);
+    expect(url.origin).toBe(base);
+    expect(url.pathname).toBe("/provider-logout");
+    expect(url.searchParams.get("client_id")).toBe("jetkvm");
+    expect(url.searchParams.get("post_logout_redirect_uri")).toBe(
+      `${base}/auth/oidc/logout-complete`,
+    );
+    for (const key of ["id_token_hint", "access_token", "refresh_token"])
+      expect(url.searchParams.has(key)).toBe(false);
+    const provider = await fetch(url, { redirect: "manual" });
+    const callback = provider.headers.get("location")!;
+    const binding = responseCookies(response);
+    expect((await fetch(callback, { redirect: "manual" })).status).toBe(400);
+    const returned = await fetch(callback, {
+      redirect: "manual",
+      headers: { Cookie: binding },
+    });
+    expect(returned.status).toBe(302);
+    expect(returned.headers.get("location")).toBe(`${base}/login`);
+    expect(
+      (await fetch(callback, { redirect: "manual", headers: { Cookie: binding } }))
+        .status,
+    ).toBe(400);
+  });
+  it("rejects cross-site, form-encoded and submitted provider/redirect overrides", async () => {
+    const cookie = responseCookies(await finish(await start()));
+    expect(
+      (
+        await logoutRequest(
+          cookie,
+          { providerLogout: true },
+          "https://attacker.example.test",
+        )
+      ).status,
+    ).toBe(403);
+    const form = await fetch(`${base}/logout`, {
+      method: "POST",
+      headers: {
+        Origin: base,
+        Cookie: cookie,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: "providerLogout=true",
+    });
+    expect(form.status).toBe(403);
+    expect(
+      (
+        await logoutRequest(cookie, {
+          providerLogout: true,
+          returnTo: "https://attacker.example.test/",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await logoutRequest(cookie, { providerLogout: true, provider: "another" })).status,
+    ).toBe(400);
+    expect((await fetch(`${base}/me`, { headers: { Cookie: cookie } })).status).toBe(200);
+  });
+  it("expires state and rejects a wrong browser without consuming the correct proof", async () => {
+    const response = await logoutRequest(responseCookies(await finish(await start())), {
+      providerLogout: true,
+    });
+    const target = new URL((await response.json()).redirectTo);
+    const callback = `${base}/auth/oidc/logout-complete?${new URLSearchParams({ state: target.searchParams.get("state")! })}`;
+    const binding = responseCookies(response);
+    expect(
+      (
+        await fetch(callback, {
+          redirect: "manual",
+          headers: { Cookie: "jetkvm_oidc_logout_browser=wrong" },
+        })
+      ).status,
+    ).toBe(400);
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 6 * 60_000);
+    expect(
+      (await fetch(callback, { redirect: "manual", headers: { Cookie: binding } }))
+        .status,
+    ).toBe(400);
+  });
+  it.each(["missing", "insecure"])(
+    "falls back to local logout for %s metadata",
+    async mode => {
+      const original = auth;
+      logoutMode = mode;
+      auth = freshLogoutAuth(`logout-${mode}`);
+      try {
+        const cookie = responseCookies(await finish(await start(`logout-${mode}`)));
+        const me = await fetch(`${base}/me`, { headers: { Cookie: cookie } });
+        expect((await me.json()).oidcLogoutProvider).toBeUndefined();
+        const response = await logoutRequest(cookie, { providerLogout: true });
+        expect(await response.json()).toEqual({ message: "Logged out" });
+        expect(response.headers.getSetCookie().join(";")).toContain("session=;");
+      } finally {
+        auth = original;
+      }
+    },
+  );
+  it("retains local logout when fresh discovery is unavailable", async () => {
+    const cookie = responseCookies(await finish(await start()));
+    const original = auth;
+    logoutMode = "unavailable";
+    auth = freshLogoutAuth("sso");
+    try {
+      const response = await logoutRequest(cookie, { providerLogout: true });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ message: "Logged out" });
+      expect(response.headers.getSetCookie().join(";")).toContain("session=;");
+    } finally {
+      auth = original;
+    }
+  });
+  it("falls back locally after provider removal or client ID change", async () => {
+    const cookie = responseCookies(await finish(await start()));
+    const original = auth;
+    try {
+      auth = createOIDCAuth([], {
+        API_HOSTNAME: base,
+        APP_HOSTNAME: base,
+        NODE_ENV: "development",
+      } as NodeJS.ProcessEnv);
+      expect(
+        await (await logoutRequest(cookie, { providerLogout: true })).json(),
+      ).toEqual({ message: "Logged out" });
+      auth = createOIDCAuth(
+        [
+          {
+            key: "sso",
+            label: "SSO",
+            issuer,
+            clientId: "changed",
+            clientSecretEnv: "TEST_OIDC_SECRET",
+          },
+        ],
+        {
+          API_HOSTNAME: base,
+          APP_HOSTNAME: base,
+          TEST_OIDC_SECRET: "test-secret",
+          NODE_ENV: "development",
+        } as NodeJS.ProcessEnv,
+      );
+      expect(
+        await (await logoutRequest(cookie, { providerLogout: true })).json(),
+      ).toEqual({ message: "Logged out" });
+    } finally {
+      auth = original;
+    }
+  });
+  it("supports explicit no-return logout without storing a browser callback", async () => {
+    const original = auth;
+    logoutMode = "requires-hint";
+    auth = freshLogoutAuth("no-return", false);
+    try {
+      const response = await logoutRequest(
+        responseCookies(await finish(await start("no-return"))),
+        { providerLogout: true },
+      );
+      const url = new URL((await response.json()).redirectTo);
+      expect(url.searchParams.get("client_id")).toBe("jetkvm");
+      const provider = await fetch(url, { redirect: "manual" });
+      expect(provider.status).toBe(200);
+      expect(await provider.text()).toBe("Provider session ended");
+      for (const key of ["state", "post_logout_redirect_uri", "id_token_hint"])
+        expect(url.searchParams.has(key)).toBe(false);
+      expect(response.headers.getSetCookie().join(";")).not.toContain(
+        "jetkvm_oidc_logout_browser=",
+      );
+      expect(response.headers.getSetCookie().join(";")).toContain("session=;");
+    } finally {
+      auth = original;
+    }
+  });
+  it("does not let an old callback clear a newly signed-in account", async () => {
+    const response = await logoutRequest(responseCookies(await finish(await start())), {
+      providerLogout: true,
+    });
+    const target = new URL((await response.json()).redirectTo);
+    claims.sub = "logout-new-account";
+    claims.email = `logout-new-${suffix}@oidc.test`;
+    const newSession = responseCookies(await finish(await start()));
+    const callback = `${base}/auth/oidc/logout-complete?${new URLSearchParams({ state: target.searchParams.get("state")! })}`;
+    const returned = await fetch(callback, {
+      redirect: "manual",
+      headers: { Cookie: responseCookies(response) + "; " + newSession },
+    });
+    expect(returned.status).toBe(302);
+    expect(returned.headers.getSetCookie().join(";")).not.toContain("session=;");
+    const me = await fetch(`${base}/me`, { headers: { Cookie: newSession } });
+    expect((await me.json()).email).toBe(claims.email);
+  });
+});
+
+describe("server session context during OIDC callbacks", () => {
+  it.each([true, false])(
+    "rejects a late callback when a different valid SID is presented (prior=%s)",
+    async hadPrevious => {
+      const old = hadPrevious ? responseCookies(await finish(await start())) : undefined;
+      const pending = await start("sso", {}, undefined, old);
+      const newer = responseCookies(await finish(await start()));
+      const response = await finish({
+        ...pending,
+        cookie: pending.cookie + "; " + newer,
+      });
+      expect(response.status).toBe(401);
+      expect((await fetch(`${base}/me`, { headers: { Cookie: newer } })).status).toBe(
+        200,
+      );
+      if (old)
+        expect((await fetch(`${base}/me`, { headers: { Cookie: old } })).status).toBe(
+          200,
+        );
+    },
+  );
+  it("revokes only the start-captured SID when the Strict cookie is absent", async () => {
+    const old = responseCookies(await finish(await start()));
+    const pending = await start("sso", {}, undefined, old);
+    const newer = responseCookies(await finish(await start()));
+    const completed = await finish(pending);
+    expect(completed.status).toBe(302);
+    expect((await fetch(`${base}/me`, { headers: { Cookie: old } })).status).toBe(401);
+    expect((await fetch(`${base}/me`, { headers: { Cookie: newer } })).status).toBe(200);
+  });
+  it("allows a fresh sign-in with an expired cookie still presented", async () => {
+    const old = responseCookies(await finish(await start()));
+    const raw = JSON.parse(
+      Buffer.from(
+        old
+          .split(";")
+          .find(c => c.trim().startsWith("session="))!
+          .trim()
+          .slice(8),
+        "base64",
+      ).toString(),
+    ).sid;
+    await prisma.cloudSession.update({
+      where: { id: createHash("sha256").update(raw).digest("hex") },
+      data: { expiresAt: new Date(Date.now() - 1) },
+    });
+    const pending = await start("sso", {}, undefined, old);
+    expect(
+      (await finish({ ...pending, cookie: pending.cookie + "; " + old })).status,
+    ).toBe(302);
   });
 });

@@ -8,7 +8,8 @@ import { Device } from "@prisma/client";
 import { Server, ServerResponse } from "node:http";
 import { cookieSessionMiddleware } from ".";
 import express from "express";
-import { getCloudIdentity, getSessionUser } from "./session";
+import { authenticateSession, getCloudIdentity, getSessionID, onSessionRevoked } from "./session";
+import { isIdentityAllowed } from "./auth";
 import { effectiveSku, normalizeSku } from "./skus";
 
 export interface DeviceConnection {
@@ -41,8 +42,8 @@ async function updateDeviceLastSeen(id: string) {
   }
 }
 
-const wssDevice = new WebSocketServer({ noServer: true });
-const wssClient = new WebSocketServer({ noServer: true });
+const wssDevice = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+const wssClient = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
 // WebSocket router - routes WebSocket connections based on URL path
 export function registerWebSocketRouter(
@@ -70,11 +71,7 @@ export function registerWebSocketRouter(
 // ==========================================================================
 
 // Handle device WebSocket connection requests
-async function handleDeviceSocketRequest(
-  req: IncomingMessage,
-  socket: Socket,
-  head: Buffer,
-) {
+async function handleDeviceSocketRequest(req: IncomingMessage, socket: Socket, head: Buffer) {
   try {
     // Authenticate device
     const device = await authenticateDeviceRequest(req);
@@ -84,9 +81,7 @@ async function handleDeviceSocketRequest(
 
     // Inflight means that the device has connected, a client has connected to that device via HTTP, and they're now doing the signaling dance
     if (inFlight.has(device.id)) {
-      console.log(
-        `[Device] Device ${device.id} already has an inflight client connection.`,
-      );
+      console.log(`[Device] Device ${device.id} already has an inflight client connection.`);
       return socket.destroy();
     }
 
@@ -198,9 +193,7 @@ function setupDeviceWebSocket(deviceWs: WebSocket, device: Device, req: Incoming
   });
 
   deviceWs.on("close", async (code, reason) => {
-    console.log(
-      `[Device] Connection closed for ${id} with code ${code} and reason ${reason}`,
-    );
+    console.log(`[Device] Connection closed for ${id} with code ${code} and reason ${reason}`);
     await cleanup();
   });
 
@@ -218,12 +211,16 @@ function setupDeviceWebSocket(deviceWs: WebSocket, device: Device, req: Incoming
 // ==========================================================================
 
 // Handle client WebSocket connection requests
-async function handleClientSocketRequest(
-  req: IncomingMessage,
-  socket: Socket,
-  head: Buffer,
-) {
+async function handleClientSocketRequest(req: IncomingMessage, socket: Socket, head: Buffer) {
   try {
+    const origins = [process.env.APP_HOSTNAME, process.env.API_HOSTNAME]
+      .filter(Boolean)
+      .map(raw => new URL(raw!).origin);
+    if (typeof req.headers.origin !== "string" || !origins.includes(req.headers.origin)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     // Apply session middleware to access authentication
     cookieSessionMiddleware(req as any, {} as any, async () => {
       try {
@@ -257,13 +254,14 @@ async function handleClientSocketRequest(
 
 // Authenticate the client connection
 async function authenticateClientRequest(req: Request & { session: any }) {
-  if (!req.session?.userId) {
+  if (!req.session?.sid) {
     console.log("[Client] No authentication token.");
     return { deviceId: null };
   }
 
   try {
-    const sessionUser = getSessionUser(req as unknown as express.Request);
+    const sessionUser = await authenticateSession(req as unknown as express.Request);
+    if (!isIdentityAllowed(sessionUser.email)) return { deviceId: null };
     const url = new URL(req.url || "", "http://localhost");
     const deviceId = url.searchParams.get("id");
 
@@ -285,6 +283,8 @@ async function authenticateClientRequest(req: Request & { session: any }) {
 
     return {
       deviceId,
+      request: req as unknown as express.Request,
+      sessionId: getSessionID(req as unknown as express.Request),
       providerToken: sessionUser.providerToken,
       cloudIdentity: getCloudIdentity(req as unknown as express.Request),
       authProvider: sessionUser.provider,
@@ -299,7 +299,13 @@ async function authenticateClientRequest(req: Request & { session: any }) {
 function setupClientWebSocket(
   clientWs: WebSocket,
   deviceId: string,
-  sessionAuth: { providerToken?: string; cloudIdentity: string; authProvider: string },
+  sessionAuth: {
+    request: express.Request;
+    sessionId: string;
+    providerToken?: string;
+    cloudIdentity: string;
+    authProvider: string;
+  },
 ) {
   console.log(`[Client] New connection for device ${deviceId}`);
 
@@ -318,12 +324,8 @@ function setupClientWebSocket(
     return clientWs.close();
   }
 
-  console.log(
-    "[Client] Sending client device-metadata, version:",
-    version,
-    " - ",
-    deviceId,
-  );
+  inFlight.add(deviceId);
+  console.log("[Client] Sending client device-metadata, version:", version, " - ", deviceId);
 
   clientWs.send(
     JSON.stringify({
@@ -332,67 +334,111 @@ function setupClientWebSocket(
     }),
   );
 
-  // Handle message forwarding from client to device
+  let cleaned = false;
+  const revalidate = async () => {
+    const current = await authenticateSession(sessionAuth.request);
+    if (
+      !isIdentityAllowed(current.email) ||
+      !(await prisma.device.findUnique({
+        where: { id: deviceId, userId: current.userId },
+        select: { id: true },
+      }))
+    )
+      throw new Error("Cloud session no longer authorized");
+    sessionAuth.cloudIdentity = current.email;
+    sessionAuth.providerToken = current.providerToken;
+    sessionAuth.authProvider = current.provider;
+  };
+  const unsubscribe = onSessionRevoked(id => {
+    if (id === sessionAuth.sessionId) clientWs.close(1008, "Session revoked");
+  });
+  const sessionCheck = setInterval(() => {
+    void revalidate().catch(() => clientWs.close(1008, "Session expired or revoked"));
+  }, 20_000);
+  sessionCheck.unref();
+  let queued = 0;
+  let forwarding = Promise.resolve();
+  // Serialize bounded message checks so async authorization cannot reorder offers
+  // and ICE messages. A failed DB/session check closes before forwarding.
   clientWs.on("message", data => {
-    // Handle ping/pong
-    if (data.toString() === "ping") return clientWs.send("pong");
-
-    try {
-      const msg = JSON.parse(data.toString());
-
-      switch (msg.type) {
-        case "offer":
-          console.log(`[Client] Sending offer to device ${deviceId}`);
-          deviceWs.send(
-            JSON.stringify({
-              type: "offer",
-              data: {
-                sd: msg.data.sd,
-                ip,
-                iceServers,
-                OidcGoogle: sessionAuth.authProvider === "google" ? sessionAuth.providerToken : undefined,
-                CloudIdentity: sessionAuth.cloudIdentity,
-                AuthProvider: sessionAuth.authProvider,
-                ProviderToken: sessionAuth.providerToken,
-              },
-            }),
-          );
-          break;
-
-        case "new-ice-candidate":
-          console.log(`[Client] Sending ICE candidate to device ${deviceId}`);
-          deviceWs.send(
-            JSON.stringify({
-              type: "new-ice-candidate",
-              data: msg.data,
-            }),
-          );
-          break;
-      }
-    } catch (error) {
-      console.error(`[Client] Error processing message for ${deviceId}:`, error);
+    if (++queued > 64) {
+      clientWs.close(1008, "Too many pending messages");
+      return;
     }
+    forwarding = forwarding
+      .then(async () => {
+        await revalidate();
+        if (clientWs.readyState !== WebSocket.OPEN) return;
+        if (data.toString() === "ping") {
+          clientWs.send("pong");
+          return;
+        }
+        try {
+          const msg = JSON.parse(data.toString());
+
+          switch (msg.type) {
+            case "offer":
+              console.log(`[Client] Sending offer to device ${deviceId}`);
+              deviceWs.send(
+                JSON.stringify({
+                  type: "offer",
+                  data: {
+                    sd: msg.data.sd,
+                    ip,
+                    iceServers,
+                    OidcGoogle:
+                      sessionAuth.authProvider === "google" ? sessionAuth.providerToken : undefined,
+                    CloudIdentity: sessionAuth.cloudIdentity,
+                    AuthProvider: sessionAuth.authProvider,
+                    ProviderToken: sessionAuth.providerToken,
+                  },
+                }),
+              );
+              break;
+
+            case "new-ice-candidate":
+              console.log(`[Client] Sending ICE candidate to device ${deviceId}`);
+              deviceWs.send(
+                JSON.stringify({
+                  type: "new-ice-candidate",
+                  data: msg.data,
+                }),
+              );
+              break;
+          }
+        } catch {
+          clientWs.close(1008, "Invalid signaling message");
+        }
+      })
+      .catch(() => {
+        clientWs.close(1008, "Session expired or revoked");
+      })
+      .finally(() => {
+        queued--;
+      });
   });
 
-  // Handle message forwarding from device to client
+  // Responses and ICE candidates are privileged too: recheck both directions,
+  // including manual registry revocation, account changes and database outages.
+  let incomingQueued = 0;
+  let incoming = Promise.resolve();
   const deviceMessageHandler = (event: MessageEvent) => {
-    try {
-      const msg = JSON.parse(event.data as string);
-
-      switch (msg.type) {
-        case "answer":
-          console.log(`[Device] Sending answer to client for ${deviceId}`);
-          clientWs.send(JSON.stringify({ type: "answer", data: msg.data }));
-          break;
-
-        case "new-ice-candidate":
-          console.log(`[Device] Sending ICE candidate to client for ${deviceId}`);
-          clientWs.send(JSON.stringify({ type: "new-ice-candidate", data: msg.data }));
-          break;
-      }
-    } catch (error) {
-      console.error(`[Device] Error processing message for ${deviceId}:`, error);
+    if (++incomingQueued > 64) {
+      clientWs.close(1008, "Too many pending messages");
+      return;
     }
+    incoming = incoming
+      .then(async () => {
+        await revalidate();
+        if (clientWs.readyState !== WebSocket.OPEN) return;
+        const msg = JSON.parse(event.data as string);
+        if (msg.type === "answer" || msg.type === "new-ice-candidate")
+          clientWs.send(JSON.stringify({ type: msg.type, data: msg.data }));
+      })
+      .catch(() => clientWs.close(1008, "Session expired or revoked"))
+      .finally(() => {
+        incomingQueued--;
+      });
   };
 
   // Store original handlers so we can restore them
@@ -418,6 +464,12 @@ function setupClientWebSocket(
     clientWs.terminate();
   };
 
+  // Protocol/payload errors are untrusted input and must not become an
+  // unhandled EventEmitter error that can stop the API process.
+  clientWs.on("error", () => {
+    cleanup();
+    clientWs.terminate();
+  });
   // Handle client disconnection
   clientWs.on("close", () => {
     console.log(`[Client] Connection closed for ${deviceId}`);
@@ -426,6 +478,10 @@ function setupClientWebSocket(
 
   // Cleanup function
   function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(sessionCheck);
+    unsubscribe();
     // Restore original device handlers
     deviceWs.onmessage = originalHandlers.onmessage;
     deviceWs.onerror = originalHandlers.onerror;

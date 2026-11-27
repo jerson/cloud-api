@@ -44,7 +44,7 @@ export const List = async (req: express.Request, res: express.Response) => {
 
 export const Retrieve = async (
   req: express.Request<{ id: string }>,
-  res: express.Response
+  res: express.Response,
 ) => {
   const sessionUser = getSessionUser(req);
   const { id } = req.params;
@@ -61,7 +61,7 @@ export const Retrieve = async (
 
 export const Update = async (
   req: express.Request<{ id: string }>,
-  res: express.Response
+  res: express.Response,
 ) => {
   const sessionUser = getSessionUser(req);
 
@@ -101,7 +101,7 @@ export const Token = async (req: express.Request, res: express.Response) => {
 
 export const Delete = async (
   req: express.Request<{ id: string }>,
-  res: express.Response
+  res: express.Response,
 ) => {
   if (req.headers.authorization?.startsWith("Bearer ")) {
     const secretToken = req.headers.authorization.split("Bearer ")[1];
@@ -113,16 +113,9 @@ export const Delete = async (
     return res.status(204).send();
   }
 
-  // If the user doesn't have a secret token, we check their session cookie
-  try {
-    await new Promise<void>(resolve => {
-      authenticated(req, res, () => {
-        resolve();
-      });
-    });
-  } catch (error) {
-    throw new BadRequestError("Unauthorized");
-  }
+  // Await authentication directly so async DB/expiry failures terminate the
+  // request instead of leaving a Promise and unhandled rejection behind.
+  await authenticated(req, res, () => {});
 
   const sessionUser = getSessionUser(req);
 

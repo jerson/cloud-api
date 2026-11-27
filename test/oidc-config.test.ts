@@ -84,3 +84,24 @@ describe("Mycalidraw-compatible OIDC configuration", () => {
     "https://user:password@example.com/icon.svg",
   ])("rejects icon %s", icon => expect(validOIDCIcon(icon)).toBe(false));
 });
+
+describe("provider logout return configuration", () => {
+  it("accepts an explicit false return policy and rejects non-booleans", () => {
+    const entry = {
+      key: "sso",
+      label: "SSO",
+      issuer: "https://auth.example.test",
+      clientId: "cloud",
+      clientSecretEnv: "TEST_SECRET",
+      logoutReturn: false,
+    };
+    const env = {
+      NODE_ENV: "production",
+      TEST_SECRET: "disposable",
+    } as NodeJS.ProcessEnv;
+    expect(parseOIDCProviders(JSON.stringify([entry]), env)[0].logoutReturn).toBe(false);
+    expect(() =>
+      parseOIDCProviders(JSON.stringify([{ ...entry, logoutReturn: "false" }]), env),
+    ).toThrow();
+  });
+});

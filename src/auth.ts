@@ -1,8 +1,8 @@
 import { createHash, timingSafeEqual } from "crypto";
 import { type NextFunction, type Request, type Response } from "express";
-import { UnauthorizedError } from "./errors";
+import { ForbiddenError, UnauthorizedError } from "./errors";
 import { normalizeEmail } from "./email";
-import { getSessionUser } from "./session";
+import { authenticateSession } from "./session";
 
 const ALLOWED_IDENTITIES = process.env.ALLOWED_IDENTITIES?.split(",")
   .map(identity => identity.trim().toLowerCase())
@@ -22,7 +22,20 @@ export const isIdentityAllowed = (identity?: string | null) => {
 };
 
 export const authenticated = async (req: Request, res: Response, next: NextFunction) => {
-  const sessionUser = getSessionUser(req);
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    const allowed = [process.env.APP_HOSTNAME, process.env.API_HOSTNAME]
+      .filter(Boolean)
+      .flatMap(raw => {
+        try {
+          return [new URL(raw!).origin];
+        } catch {
+          return [];
+        }
+      });
+    if (!allowed.includes(req.get("Origin") ?? ""))
+      throw new ForbiddenError("Invalid request origin");
+  }
+  const sessionUser = await authenticateSession(req);
   if (!isIdentityAllowed(sessionUser.email)) {
     throw new UnauthorizedError("Account is not in the allowlist", "account_not_allowed");
   }

@@ -9,6 +9,7 @@ export interface OIDCProvider {
   clientId: string;
   clientSecretEnv: string;
   requireVerifiedEmail?: boolean;
+  logoutReturn?: boolean;
 }
 
 export const allowsOIDCURL = (raw: string, production: boolean) => {
@@ -91,6 +92,7 @@ export function parseOIDCProviders(
     "clientId",
     "clientSecretEnv",
     "requireVerifiedEmail",
+    "logoutReturn",
   ];
   return entries.map((entry, i) => {
     if (
@@ -118,7 +120,8 @@ export function parseOIDCProviders(
       !/^[A-Za-z_][A-Za-z0-9_]*$/.test(p.clientSecretEnv) ||
       (p.icon !== undefined && (typeof p.icon !== "string" || !validOIDCIcon(p.icon))) ||
       (p.requireVerifiedEmail !== undefined &&
-        typeof p.requireVerifiedEmail !== "boolean")
+        typeof p.requireVerifiedEmail !== "boolean") ||
+      (p.logoutReturn !== undefined && typeof p.logoutReturn !== "boolean")
     ) {
       throw new Error(`Invalid OIDC provider entry ${i + 1}`);
     }
