@@ -18,7 +18,7 @@ import { AUTH_PROVIDERS, validateAuthProviderEnv } from "./auth-providers";
 import { publicOIDCProviders, validateOIDCProviderEnv } from "./oidc-config";
 import { createOIDCAuth } from "./providers/oidc";
 import * as GoogleAuth from "./providers/google";
-import { getSessionUser } from "./session";
+import { getSessionUser, pruneSessions } from "./session";
 
 declare global {
   namespace NodeJS {
@@ -114,6 +114,7 @@ app.get(
       email: sessionUser.email,
       picture: sessionUser.picture,
       provider: sessionUser.provider,
+      oidcLogoutProvider: await oidcAuth.logoutProvider(req),
     });
   },
 );
@@ -157,59 +158,12 @@ app.get("/auth/providers", (_req, res) => {
 });
 app.post("/auth/oidc/:provider/start", oidcAuth.start);
 app.get("/auth/oidc/:provider/callback", oidcAuth.callback);
+app.get("/auth/oidc/logout-complete", oidcAuth.logoutCallback);
 app.post("/oidc/google", GoogleAuth.Google);
 app.get("/oidc/callback_o", GoogleAuth.Callback);
-app.get("/oidc/callback", (req, res) => {
-  /*
-   * We set the session cookie in the /oidc/google route as a part of 302 redirect to the OIDC login page
-   * When the OIDC provider redirects back to the /oidc/callback route, the session cookie won't be sent as it seen by the browser as a new session,
-   * and SameSite=Lax|Strict doesn't regard it as a same-site request.
-   *
-   * One solution, is to simply to use SameSite=None; Secure. Not nice for CSRF, and safari doesn't like it.
-   * Another solution is to simply return 200 and then redirect with HTML to the /oidc/callback_o route, which will have the session cookie.
-   * We went with the latter, and now we can have SameSite=Strict cookies:
-   * https://stackoverflow.com/questions/42216700/how-can-i-redirect-after-oauth2-with-samesite-strict-and-still-get-my-cookies
-   * */
-  const callbackUrl = req.url.replace("/oidc/callback", "/oidc/callback_o");
-  return res.send(
-    `<html>
-      <head>
-        <meta http-equiv="refresh" content="0; URL='${callbackUrl}'"/>
-        <script>
-          // Initial theme setup
-          document.documentElement.classList.toggle(
-            "dark",
-            localStorage.theme === "dark" ||
-              (!("theme" in localStorage) &&
-                window.matchMedia("(prefers-color-scheme: dark)").matches),
-          );
+app.get("/oidc/callback", GoogleAuth.CallbackBridge);
 
-          // Listen for system theme changes
-          window
-            .matchMedia("(prefers-color-scheme: dark)")
-            .addEventListener("change", ({ matches }) => {
-              if (!("theme" in localStorage)) {
-                // Only auto-switch if user hasn't manually set a theme
-                document.documentElement.classList.toggle("dark", matches);
-              }
-            });
-        </script>
-        <style>
-          body {background-color: #0f172a;}
-        </style>
-      </head>
-      <body></body>
-    </html>`,
-  );
-});
-
-app.post(
-  "/logout",
-  (req: express.Request, res: express.Response) => {
-    req.session = null;
-    return res.json({ message: "Logged out" });
-  }
-);
+app.post("/logout", oidcAuth.logout);
 
 // Error-handling middleware
 app.use(
@@ -243,3 +197,7 @@ initializeWebRTCSignaling(server);
 
 // Register new R2 releases at the default rollout, now and every 30 minutes.
 scheduleReleaseSync(releaseSync);
+
+// Bounded expiry cleanup; authentication always checks expiry even before sweep.
+const sessionSweep = setInterval(() => { void pruneSessions().catch(() => console.error("Session cleanup temporarily unavailable")); }, 5 * 60_000);
+sessionSweep.unref();

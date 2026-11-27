@@ -10,9 +10,9 @@ export async function completeCloudLogin(
   user: SessionUser,
   deviceId?: string,
   returnTo = `${process.env.APP_HOSTNAME}/devices`,
+  login?: { previousSessionId?: string },
 ) {
-  req.session = {};
-  setSessionUser(req, user);
+  await setSessionUser(req, user, login);
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Referrer-Policy", "no-referrer");
   if (!deviceId) return res.redirect(returnTo);
@@ -22,7 +22,7 @@ export async function completeCloudLogin(
     select: { userId: true },
   });
   if (device && device.userId !== user.userId) {
-    return res.redirect(`${process.env.APP_HOSTNAME}/already-adopted`);
+    return res.redirect(`${process.env.APP_HOSTNAME}/devices/already-adopted`);
   }
   const tempToken = randomBytes(20).toString("hex");
   await prisma.user.update({

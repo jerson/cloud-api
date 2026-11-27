@@ -6,7 +6,8 @@
     "issuer": "https://id.example.com/application/o/jetkvm/",
     "clientId": "replace-with-jetkvm-client-id",
     "clientSecretEnv": "JETKVM_AUTHENTIK_CLIENT_SECRET",
-    "requireVerifiedEmail": false
+    "requireVerifiedEmail": false,
+    "logoutReturn": false
   },
   {
     "key": "sso",

@@ -7,8 +7,17 @@ import { normalizeEmail } from "../email";
 import { isIdentityAllowed } from "../auth";
 import { upsertUserIdentity } from "../user-identities";
 import { completeCloudLogin } from "./cloud-login";
+import {
+  authenticateSession,
+  assertLoginSession,
+  clearSessionUser,
+  getSessionID,
+  getSessionUser,
+} from "../session";
 
 const COOKIE = "jetkvm_oidc_browser";
+const LOGOUT_COOKIE = "jetkvm_oidc_logout_browser";
+const LOGOUT_CALLBACK = "/auth/oidc/logout-complete";
 const TTL = 5 * 60_000;
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 interface Attempt {
@@ -20,6 +29,7 @@ interface Attempt {
   expires: number;
   deviceId?: string;
   returnTo: string;
+  previousSessionId?: string;
 }
 
 export function oidcReturnTo(
@@ -50,8 +60,56 @@ export function oidcReturnTo(
   return url.href;
 }
 
+const USERINFO_LIMIT = 128 * 1024;
+
+// openid-client v5 verifies the ID token, but its UserInfo helper buffers the
+// response without a size bound. Use the standard JSON UserInfo response with
+// native fetch so both headers and streaming reads share a fixed deadline and
+// response cap. Redirects must never forward the bearer token elsewhere.
+async function fetchOIDCUserInfo(endpoint: string, accessToken: unknown) {
+  if (typeof accessToken !== "string" || !accessToken)
+    throw new Error("Missing UserInfo access token");
+  const response = await fetch(endpoint, {
+    headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (
+    !response.ok ||
+    !response.body ||
+    response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !==
+      "application/json"
+  ) {
+    await response.body?.cancel();
+    throw new Error("Invalid UserInfo response");
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > USERINFO_LIMIT) throw new Error("UserInfo response exceeds limit");
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+  const info: unknown = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+  if (!info || typeof info !== "object" || Array.isArray(info))
+    throw new Error("Invalid UserInfo claims");
+  return info as Record<string, unknown>;
+}
+
 export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
   const attempts = new Map<string, Attempt>();
+  const logoutAttempts = new Map<
+    string,
+    { key: string; issuer: string; clientId: string; browser: string; expires: number }
+  >();
   const clients = new Map<string, Promise<Client>>();
   const providerByKey = (req: Request) => {
     const provider = providers.find(p => p.key === req.params.provider);
@@ -76,6 +134,16 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
             throw new Error("Invalid OIDC discovery endpoint");
           }
         }
+        if (
+          issuer.metadata.userinfo_endpoint !== undefined &&
+          (typeof issuer.metadata.userinfo_endpoint !== "string" ||
+            !allowsOIDCURL(
+              issuer.metadata.userinfo_endpoint,
+              env.NODE_ENV === "production",
+            ))
+        ) {
+          throw new Error("Invalid OIDC UserInfo endpoint");
+        }
         const methods = issuer.metadata.token_endpoint_auth_methods_supported ?? [
           "client_secret_basic",
         ];
@@ -96,8 +164,8 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
           "RS512",
           "PS512",
           "ES512",
-        ].find(alg =>
-          Array.isArray(signingAlgorithms) && signingAlgorithms.includes(alg),
+        ].find(
+          alg => Array.isArray(signingAlgorithms) && signingAlgorithms.includes(alg),
         );
         if (!signingAlgorithm)
           throw new Error("OIDC provider must support asymmetric signed ID tokens");
@@ -122,7 +190,142 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
     path: "/auth/oidc",
   };
 
+  const logoutCookieOptions = { ...cookieOptions, path: LOGOUT_CALLBACK };
+  const associatedProvider = (req: Request) => {
+    let session;
+    try {
+      session = getSessionUser(req);
+    } catch {
+      return undefined;
+    }
+    return providers.find(
+      p =>
+        p.key === session.oidcProviderKey &&
+        p.clientId === session.oidcClientId &&
+        session.provider === `oidc:${p.issuer}`,
+    );
+  };
+  const logoutEndpoint = (client: Client) => {
+    const raw = client.issuer.metadata.end_session_endpoint;
+    return typeof raw === "string" && allowsOIDCURL(raw, env.NODE_ENV === "production")
+      ? raw
+      : undefined;
+  };
+  const logoutProvider = async (req: Request) => {
+    const p = associatedProvider(req);
+    if (!p) return undefined;
+    try {
+      return logoutEndpoint(await getClient(p)) ? p.label : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   return {
+    logoutProvider,
+    logout: async (req: Request, res: Response) => {
+      // SameSite alone is not the logout CSRF boundary. Accept only the exact
+      // configured UI/API origin and JSON, never cross-site form submissions.
+      if (
+        ![new URL(env.APP_HOSTNAME).origin, new URL(env.API_HOSTNAME).origin].includes(
+          req.get("Origin") ?? "",
+        ) ||
+        req.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !==
+          "application/json"
+      )
+        throw new ForbiddenError("Invalid logout origin or encoding");
+      const body = req.body ?? {};
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).some(key => key !== "providerLogout") ||
+        (body.providerLogout !== undefined && typeof body.providerLogout !== "boolean")
+      )
+        throw new BadRequestError("Invalid logout request");
+      try {
+        await authenticateSession(req);
+      } catch (error) {
+        if (!(error instanceof UnauthorizedError)) throw error;
+      }
+      const p = associatedProvider(req);
+      // Revoke authoritative state before clearing the cookie or contacting SSO.
+      await clearSessionUser(req);
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      const local = () => res.json({ message: "Logged out" });
+      if (!body.providerLogout || !p) return local();
+      for (const [key, attempt] of logoutAttempts)
+        if (attempt.expires <= Date.now()) logoutAttempts.delete(key);
+      if (logoutAttempts.size >= 1000) return local();
+      try {
+        const endpoint = logoutEndpoint(await getClient(p));
+        if (!endpoint) return local();
+        const state = randomBytes(32).toString("base64url");
+        const browser = randomBytes(32).toString("base64url");
+        const target = new URL(endpoint);
+        target.searchParams.delete("id_token_hint");
+        target.searchParams.delete("logout_hint");
+        // Exact application-owned return destination; no submitted return URL,
+        // access token, refresh token or ID-token hint is persisted or exposed.
+        target.searchParams.set("client_id", p.clientId);
+        if (p.logoutReturn === false) {
+          // Explicit compatibility for providers that require an ID-token hint
+          // for return URLs. End SSO without requesting a callback or storing JWTs.
+          target.searchParams.delete("post_logout_redirect_uri");
+          target.searchParams.delete("state");
+          return res.json({ message: "Logged out", redirectTo: target.href });
+        }
+        target.searchParams.set(
+          "post_logout_redirect_uri",
+          `${env.API_HOSTNAME}${LOGOUT_CALLBACK}`,
+        );
+        target.searchParams.set("state", state);
+        logoutAttempts.set(digest(state), {
+          key: p.key,
+          issuer: p.issuer,
+          clientId: p.clientId,
+          browser: digest(browser),
+          expires: Date.now() + TTL,
+        });
+        res.cookie(LOGOUT_COOKIE, browser, { ...logoutCookieOptions, maxAge: TTL });
+        return res.json({ message: "Logged out", redirectTo: target.href });
+      } catch {
+        return local();
+      }
+    },
+    logoutCallback: async (req: Request, res: Response) => {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      const state = typeof req.query.state === "string" ? req.query.state : "";
+      const browser = req.headers.cookie
+        ?.split(";")
+        .map(c => c.trim())
+        .find(c => c.startsWith(`${LOGOUT_COOKIE}=`))
+        ?.slice(LOGOUT_COOKIE.length + 1);
+      const attempt = /^[A-Za-z0-9_-]{43}$/.test(state)
+        ? logoutAttempts.get(digest(state))
+        : undefined;
+      // Do not let an attacker consume a legitimate browser's pending state.
+      if (
+        !attempt ||
+        attempt.expires <= Date.now() ||
+        !browser ||
+        digest(browser) !== attempt.browser
+      )
+        throw new BadRequestError("Invalid or expired logout return");
+      logoutAttempts.delete(digest(state));
+      res.clearCookie(LOGOUT_COOKIE, logoutCookieOptions);
+      const current = providers.find(
+        p =>
+          p.key === attempt.key &&
+          p.issuer === attempt.issuer &&
+          p.clientId === attempt.clientId,
+      );
+      if (!current) throw new BadRequestError("Logout provider configuration changed");
+      // Does not clear a new local account/session established in another tab.
+      return res.redirect(new URL("/login", env.APP_HOSTNAME).href);
+    },
     start: async (req: Request, res: Response) => {
       const provider = providerByKey(req);
       const origin = req.get("Origin");
@@ -150,7 +353,17 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
       const client = await getClient(provider);
       const browser = randomBytes(32).toString("base64url");
       const state = generators.state();
+      let previousSessionId: string | undefined;
+      if (req.session?.sid) {
+        try {
+          await authenticateSession(req);
+          previousSessionId = getSessionID(req);
+        } catch (error) {
+          if (!(error instanceof UnauthorizedError)) throw error;
+        }
+      }
       const attempt: Attempt = {
+        previousSessionId,
         key: provider.key,
         browser: digest(browser),
         state,
@@ -194,6 +407,7 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
       // Consume on the server before exchange. Replaying the browser cookie
       // cannot replay a completed (or failed) transaction.
       attempts.delete(state);
+      await assertLoginSession(req, attempt.previousSessionId);
       res.clearCookie(COOKIE, cookieOptions);
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Referrer-Policy", "no-referrer");
@@ -211,6 +425,24 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
           },
         );
         claims = tokens.claims();
+        if (client.issuer.metadata.userinfo_endpoint) {
+          // TokenSet does not validate token_type for code responses. Never
+          // reinterpret DPoP, MAC, absent or malformed tokens as bearer tokens.
+          if (
+            typeof tokens.token_type !== "string" ||
+            !/^Bearer$/i.test(tokens.token_type)
+          )
+            throw new Error("UserInfo requires a Bearer access token");
+          const info = await fetchOIDCUserInfo(
+            client.issuer.metadata.userinfo_endpoint,
+            tokens.access_token,
+          );
+          if (info.sub !== claims.sub)
+            throw new Error("UserInfo subject does not match the verified ID token");
+          // Profile/email come from one authoritative response. In particular,
+          // missing/false verification must never borrow a true ID-token value.
+          claims = { ...claims, email: info.email, email_verified: info.email_verified };
+        }
       } catch {
         throw new UnauthorizedError(
           "OIDC sign-in could not be verified; please try again",
@@ -223,9 +455,7 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
         claims.email.length > 254 ||
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(claims.email)
       ) {
-        throw new BadRequestError(
-          "OIDC provider must supply a subject and valid email in the ID token",
-        );
+        throw new BadRequestError("OIDC provider must supply a subject and valid email");
       }
       if (provider.requireVerifiedEmail !== false && claims.email_verified !== true) {
         throw new UnauthorizedError("OIDC email must be verified", "email_not_verified");
@@ -251,9 +481,12 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
           provider: identityProvider,
           providerUserId: claims.sub,
           email,
+          oidcProviderKey: provider.key,
+          oidcClientId: provider.clientId,
         },
         attempt.deviceId,
         attempt.returnTo,
+        { previousSessionId: attempt.previousSessionId },
       );
     },
   };
