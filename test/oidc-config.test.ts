@@ -39,6 +39,10 @@ describe("Mycalidraw-compatible OIDC configuration", () => {
   });
   it.each([
     { requireVerifiedEmail: "false" },
+    { idTokenSigningAlg: "none" },
+    { idTokenSigningAlg: "HS256" },
+    { idTokenSigningAlg: "ml-dsa-65" },
+    { idTokenSigningAlg: null },
     { icon: "javascript:alert(1)" },
     { issuer: "http://auth.example.com" },
     { issuer: "https://id.example.com?x=1" },
@@ -51,6 +55,17 @@ describe("Mycalidraw-compatible OIDC configuration", () => {
       parseOIDCProviders(JSON.stringify([{ ...entry, ...changes }]), env),
     ).toThrow();
   });
+  it.each(["ML-DSA-65", "ML-DSA-44", "ML-DSA-87", "RS256", "EdDSA"])(
+    "accepts a private per-provider signing algorithm %s",
+    idTokenSigningAlg => {
+      const providers = parseOIDCProviders(
+        JSON.stringify([{ ...entry, idTokenSigningAlg }]),
+        env,
+      );
+      expect(providers[0].idTokenSigningAlg).toBe(idTokenSigningAlg);
+      expect(publicOIDCProviders(providers)[0]).not.toHaveProperty("idTokenSigningAlg");
+    },
+  );
   it("rejects duplicate keys and issuers and oversized files", () => {
     expect(() => parseOIDCProviders(JSON.stringify([entry, entry]), env)).toThrow(
       /unique/,

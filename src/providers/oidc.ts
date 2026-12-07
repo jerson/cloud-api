@@ -1,12 +1,19 @@
 import type { Request, Response } from "express";
 import { createHash, randomBytes } from "node:crypto";
 import { generators, Issuer, type Client } from "openid-client";
-import { OIDC_PROVIDERS, allowsOIDCURL, type OIDCProvider } from "../oidc-config";
+import {
+  OIDC_ID_TOKEN_ALGORITHMS,
+  OIDC_PROVIDERS,
+  allowsOIDCURL,
+  type OIDCProvider,
+} from "../oidc-config";
 import { BadRequestError, ForbiddenError, UnauthorizedError } from "../errors";
 import { normalizeEmail } from "../email";
 import { isIdentityAllowed } from "../auth";
 import { upsertUserIdentity } from "../user-identities";
 import { completeCloudLogin } from "./cloud-login";
+import { fetchOIDCJSON } from "./oidc-json";
+import { isMLDSAAlgorithm, verifyMLDSAIDToken } from "./oidc-ml-dsa";
 import {
   authenticateSession,
   assertLoginSession,
@@ -60,48 +67,15 @@ export function oidcReturnTo(
   return url.href;
 }
 
-const USERINFO_LIMIT = 128 * 1024;
-
-// openid-client v5 verifies the ID token, but its UserInfo helper buffers the
-// response without a size bound. Use the standard JSON UserInfo response with
-// native fetch so both headers and streaming reads share a fixed deadline and
-// response cap. Redirects must never forward the bearer token elsewhere.
+// Use bounded, non-redirecting JSON fetches so UserInfo never forwards the bearer token.
 async function fetchOIDCUserInfo(endpoint: string, accessToken: unknown) {
   if (typeof accessToken !== "string" || !accessToken)
     throw new Error("Missing UserInfo access token");
-  const response = await fetch(endpoint, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(8000),
-  });
-  if (
-    !response.ok ||
-    !response.body ||
-    response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !==
-      "application/json"
-  ) {
-    await response.body?.cancel();
-    throw new Error("Invalid UserInfo response");
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > USERINFO_LIMIT) throw new Error("UserInfo response exceeds limit");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel();
-    reader.releaseLock();
-  }
-  const info: unknown = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
-  if (!info || typeof info !== "object" || Array.isArray(info))
-    throw new Error("Invalid UserInfo claims");
-  return info as Record<string, unknown>;
+  return fetchOIDCJSON(
+    endpoint,
+    { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
+    ["application/json"],
+  );
 }
 
 export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
@@ -153,20 +127,14 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
         if (!methods.includes(method))
           throw new Error("OIDC provider must support a client secret");
         const signingAlgorithms = issuer.metadata.id_token_signing_alg_values_supported;
-        const signingAlgorithm = [
-          "RS256",
-          "PS256",
-          "ES256",
-          "EdDSA",
-          "RS384",
-          "PS384",
-          "ES384",
-          "RS512",
-          "PS512",
-          "ES512",
-        ].find(
-          alg => Array.isArray(signingAlgorithms) && signingAlgorithms.includes(alg),
-        );
+        const advertised = (alg: string) =>
+          Array.isArray(signingAlgorithms) && signingAlgorithms.includes(alg);
+        if (p.idTokenSigningAlg && !advertised(p.idTokenSigningAlg))
+          throw new Error(
+            "OIDC provider does not advertise the configured ID token signing algorithm",
+          );
+        const signingAlgorithm =
+          p.idTokenSigningAlg ?? OIDC_ID_TOKEN_ALGORITHMS.find(advertised);
         if (!signingAlgorithm)
           throw new Error("OIDC provider must support asymmetric signed ID tokens");
         return new issuer.Client({
@@ -414,17 +382,48 @@ export function createOIDCAuth(providers = OIDC_PROVIDERS, env = process.env) {
       const client = await getClient(provider);
       let claims;
       try {
-        const tokens = await client.callback(
-          redirectURI(provider),
-          client.callbackParams(req),
-          {
-            state: attempt.state,
-            nonce: attempt.nonce,
-            code_verifier: attempt.verifier,
-            response_type: "code",
-          },
-        );
-        claims = tokens.claims();
+        const uri = redirectURI(provider);
+        const params = client.callbackParams(req);
+        const checks = {
+          state: attempt.state,
+          code_verifier: attempt.verifier,
+          response_type: "code",
+        };
+        const alg = client.metadata.id_token_signed_response_alg;
+        const mlDsa = alg && isMLDSAAlgorithm(alg) ? alg : undefined;
+        // openid-client v5 cannot validate an ML-DSA ID token, and oauthCallback
+        // rejects any ID token. Validate the code response, then use its grant
+        // method for client authentication and the PKCE exchange.
+        if (
+          mlDsa &&
+          (params.state !== attempt.state ||
+            typeof params.code !== "string" ||
+            !params.code ||
+            "error" in params ||
+            "response" in params ||
+            "id_token" in params ||
+            ((params.iss !== undefined ||
+              client.issuer.metadata.authorization_response_iss_parameter_supported) &&
+              params.iss !== provider.issuer))
+        )
+          throw new Error("Invalid OIDC authorization response");
+        const tokens = mlDsa
+          ? await client.grant({
+              grant_type: "authorization_code",
+              code: params.code,
+              redirect_uri: uri,
+              code_verifier: attempt.verifier,
+            })
+          : await client.callback(uri, params, { ...checks, nonce: attempt.nonce });
+        claims = mlDsa
+          ? await verifyMLDSAIDToken(tokens.id_token, {
+              alg: mlDsa,
+              issuer: provider.issuer,
+              clientId: provider.clientId,
+              jwksUri: client.issuer.metadata.jwks_uri!,
+              nonce: attempt.nonce,
+            })
+          : tokens.claims();
         if (client.issuer.metadata.userinfo_endpoint) {
           // TokenSet does not validate token_type for code responses. Never
           // reinterpret DPoP, MAC, absent or malformed tokens as bearer tokens.
