@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, inject, it } from "vitest";
 import {
   api,
   closed,
   createUserWithDevice,
   db,
+  emailFor,
   openSocket,
   sessionCookie,
   unsignedIdToken,
@@ -11,7 +12,7 @@ import {
 
 beforeEach(async () => {
   await db.device.deleteMany({ where: { id: { startsWith: "e2e-dev-" } } });
-  await db.user.deleteMany({ where: { googleId: { startsWith: "e2e-dev-" } } });
+  await db.user.deleteMany({ where: { email: { startsWith: "e2e-dev-" } } });
 });
 
 function exchange(tempToken?: string) {
@@ -25,7 +26,7 @@ function exchange(tempToken?: string) {
 async function deviceWithTempToken(id: string, tempToken: string, expiresInMs: number) {
   await db.user.create({
     data: {
-      googleId: `e2e-dev-${id}-owner`,
+      email: emailFor(`${id}-owner`),
       device: {
         create: { id, tempToken, tempTokenExpiresAt: new Date(Date.now() + expiresInMs) },
       },
@@ -101,6 +102,7 @@ describe("device removal (DELETE /devices/:id)", () => {
 
     const response = await api("/devices/e2e-dev-5", {
       method: "DELETE",
+      headers: { origin: inject("appOrigin") },
       signal: AbortSignal.timeout(5000),
     });
     expect(response.status).toBe(401);
@@ -108,7 +110,7 @@ describe("device removal (DELETE /devices/:id)", () => {
     expect((await api("/healthz")).status).toBe(200);
   });
 
-  it("answers 401 to a session whose ID token Google did not sign", async () => {
+  it("answers 401 to a legacy cookie containing an unverified ID token", async () => {
     await createUserWithDevice("e2e-dev-owner-6", "e2e-dev-6", "secret-6");
     const cookie = sessionCookie({
       id_token: unsignedIdToken({ sub: "e2e-dev-owner-6" }),
@@ -116,7 +118,7 @@ describe("device removal (DELETE /devices/:id)", () => {
 
     const response = await api("/devices/e2e-dev-6", {
       method: "DELETE",
-      headers: { cookie },
+      headers: { cookie, origin: inject("appOrigin") },
       signal: AbortSignal.timeout(5000),
     });
     expect(response.status).toBe(401);

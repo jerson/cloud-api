@@ -4,12 +4,12 @@ import type WebSocket from "ws";
 import {
   api,
   closed,
+  cloudSessionCookie,
   createUserWithDevice,
   db,
+  emailFor,
   messages,
   openSocket,
-  sessionCookie,
-  unsignedIdToken,
 } from "./helpers";
 
 const OWNER = "e2e-sig-owner";
@@ -38,21 +38,29 @@ function connectDevice(headers: Record<string, string> = {}) {
   );
 }
 
-const idTokenFor = (sub: string) => unsignedIdToken({ sub });
+const PROVIDER_TOKEN = "e2e-google-provider-token";
 
-function connectClient(sub = OWNER, deviceId = DEVICE) {
+async function connectClient(sub = OWNER, deviceId = DEVICE) {
   return track(
     openSocket(`/webrtc/signaling/client?id=${deviceId}`, {
-      cookie: sessionCookie({ id_token: idTokenFor(sub) }),
+      origin: inject("appOrigin"),
+      cookie: await cloudSessionCookie(sub, { providerToken: PROVIDER_TOKEN }),
     }),
   );
 }
 
 beforeEach(async () => {
   await db.device.deleteMany({ where: { id: DEVICE } });
-  await db.user.deleteMany({ where: { googleId: { in: [OWNER, OTHER_USER] } } });
+  await db.user.deleteMany({
+    where: { email: { in: [emailFor(OWNER), emailFor(OTHER_USER)] } },
+  });
   await createUserWithDevice(OWNER, DEVICE, SECRET);
-  await db.user.create({ data: { googleId: OTHER_USER } });
+  await db.user.create({
+    data: {
+      email: emailFor(OTHER_USER),
+      identities: { create: { provider: "google", providerUserId: OTHER_USER } },
+    },
+  });
 });
 
 afterEach(async () => {
@@ -104,15 +112,24 @@ describe("device connection", () => {
 describe("client connection", () => {
   it("is refused without a session", async () => {
     await expect(
-      track(openSocket(`/webrtc/signaling/client?id=${DEVICE}`)),
+      track(
+        openSocket(`/webrtc/signaling/client?id=${DEVICE}`, {
+          origin: inject("appOrigin"),
+        }),
+      ),
     ).rejects.toThrow(/rejected/);
   });
 
   it("is refused with a session cookie signed with another secret", async () => {
     await connectDevice();
-    const cookie = sessionCookie({ id_token: idTokenFor(OWNER) }, "not-the-secret");
+    const cookie = await cloudSessionCookie(OWNER, { secret: "not-the-secret" });
     await expect(
-      track(openSocket(`/webrtc/signaling/client?id=${DEVICE}`, { cookie })),
+      track(
+        openSocket(`/webrtc/signaling/client?id=${DEVICE}`, {
+          origin: inject("appOrigin"),
+          cookie,
+        }),
+      ),
     ).rejects.toThrow(/rejected/);
   });
 
@@ -163,7 +180,7 @@ describe("signaling between the owner and the device", () => {
     expect((await client.next()).data.deviceSku).toBe("jetkvm-v2");
   });
 
-  it("forwards the offer with the device's public IP, ICE servers and the user's ID token", async () => {
+  it("forwards the offer with the device's public IP, ICE servers and the authenticated user's cloud identity", async () => {
     const device = messages(await connectDevice());
     const clientWs = await connectClient();
     const client = messages(clientWs);
@@ -176,7 +193,10 @@ describe("signaling between the owner and the device", () => {
         sd: "offer-sdp",
         ip: DEVICE_IP,
         iceServers: [inject("iceServer")],
-        OidcGoogle: idTokenFor(OWNER),
+        OidcGoogle: PROVIDER_TOKEN,
+        CloudIdentity: emailFor(OWNER),
+        AuthProvider: "google",
+        ProviderToken: PROVIDER_TOKEN,
       },
     });
   });

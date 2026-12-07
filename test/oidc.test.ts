@@ -822,7 +822,7 @@ describe("generic OIDC authorization-code login", () => {
     const other = await finish(
       await start("sso", { deviceId, returnTo: "http://192.0.2.10/adopt" }),
     );
-    expect(other.headers.get("location")).toBe(`${base}/already-adopted`);
+    expect(other.headers.get("location")).toBe(`${base}/devices/already-adopted`);
     expect(
       (await prisma.device.findUniqueOrThrow({ where: { id: deviceId } })).tempToken,
     ).toBe(device.tempToken);
