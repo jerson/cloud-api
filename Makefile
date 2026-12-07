@@ -2,7 +2,7 @@
 
 IMAGE_REPO_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DOCKER ?= docker
-REGISTRY ?= ghcr.io/your-account
+REGISTRY ?= ghcr.io/jerson
 TAG ?= latest
 PLATFORM ?= linux/amd64
 API_IMAGE ?= $(REGISTRY)/cloud-api
