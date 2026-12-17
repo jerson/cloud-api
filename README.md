@@ -95,3 +95,17 @@ docker compose up -d --build
 ```
 
 Database migrations run automatically on startup.
+
+### Container images
+
+From this repository, `make images-build` builds and loads the API image locally;
+`make images-push` builds and publishes it. The default image is
+`ghcr.io/your-account/cloud-api:latest` for `linux/amd64`. Authenticate with
+`docker login ghcr.io` before pushing, and set `REGISTRY` to your own registry
+namespace.
+
+Override settings with `make images-push TAG=oidc-v1 REGISTRY=ghcr.io/your-account`
+or add build options with `IMAGE_ARGS="--pull --no-cache"`. Use
+`make -n images-push` to preview commands and `make images-help` for usage.
+Build and publish the UI separately with the same targets from the `kvm` repository.
+

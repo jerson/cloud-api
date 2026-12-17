@@ -8,6 +8,7 @@ export const s3Client = new S3Client({
     secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
   },
   region: "auto",
+  forcePathStyle: process.env.R2_FORCE_PATH_STYLE === "true",
 });
 
 /** Bucket that holds release artifacts, and the public CDN origin they are served from. */
