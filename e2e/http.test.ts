@@ -70,7 +70,7 @@ describe("routes that need a signed-in user", () => {
   const call = (method: string, path: string, headers: Record<string, string> = {}) =>
     api(path, {
       method,
-      headers: { "content-type": "application/json", ...headers },
+      headers: { origin: appOrigin, "content-type": "application/json", ...headers },
       body: method === "GET" ? undefined : "{}",
     });
 
@@ -81,7 +81,7 @@ describe("routes that need a signed-in user", () => {
   });
 
   it.each(routes)(
-    "%s %s answers 401 to an ID token Google did not sign",
+    "%s %s answers 401 to a legacy cookie containing an unverified ID token",
     async (method, path) => {
       const cookie = sessionCookie({
         id_token: unsignedIdToken({ sub: "e2e-attacker", email: "a@e2e.test" }),
@@ -118,14 +118,22 @@ describe("sign-in and sign-out", () => {
   it("the OIDC callback passes the query on to the cookie-carrying route, on this host", async () => {
     const response = await api("/oidc/callback?code=abc&state=xyz");
     expect(response.status).toBe(200);
-    expect(await response.text()).toContain(`URL='/oidc/callback_o?code=abc&state=xyz'`);
+    expect(await response.text()).toContain(
+      `url=/oidc/callback_o?code=abc&amp;state=xyz`,
+    );
   });
 
   it("logout clears the session cookie", async () => {
     const response = await api("/logout", {
       method: "POST",
       // As behind the TLS-terminating proxy, which the secure cookie needs
-      headers: { "x-forwarded-proto": "https", cookie: sessionCookie({ id_token: "x" }) },
+      headers: {
+        "x-forwarded-proto": "https",
+        origin: appOrigin,
+        "content-type": "application/json",
+        cookie: sessionCookie({ id_token: "x" }),
+      },
+      body: "{}",
     });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ message: "Logged out" });

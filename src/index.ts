@@ -1,12 +1,10 @@
 import express from "express";
 import cors from "cors";
 import cookieSession from "cookie-session";
-import * as jose from "jose";
 import helmet from "helmet";
 import 'dotenv/config';
 
 import * as Devices from "./devices";
-import * as OIDC from "./oidc";
 import * as Webrtc from "./webrtc";
 import * as Releases from "./releases";
 
@@ -16,6 +14,11 @@ import { prisma } from "./db";
 import { baseUrl, bucketName, s3Client } from "./s3";
 import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
 import { initializeWebRTCSignaling } from "./webrtc-signaling";
+import { AUTH_PROVIDERS, validateAuthProviderEnv } from "./auth-providers";
+import { publicOIDCProviders, validateOIDCProviderEnv } from "./oidc-config";
+import { createOIDCAuth } from "./providers/oidc";
+import * as GoogleAuth from "./providers/google";
+import { getSessionUser, pruneSessions } from "./session";
 
 declare global {
   namespace NodeJS {
@@ -26,10 +29,11 @@ declare global {
       API_HOSTNAME: string;
       APP_HOSTNAME: string;
       COOKIE_SECRET: string;
+      AUTH_PROVIDERS?: string;
+      OIDC_PROVIDERS_FILE?: string;
 
-      // We use Google OIDC for authentication
-      GOOGLE_CLIENT_ID: string;
-      GOOGLE_CLIENT_SECRET: string;
+      GOOGLE_CLIENT_ID?: string;
+      GOOGLE_CLIENT_SECRET?: string;
 
       // We use Cloudflare STUN & TURN server for cloud users
       CLOUDFLARE_TURN_ID: string;
@@ -55,6 +59,8 @@ declare global {
 }
 
 const PORT = process.env.PORT || 3000;
+validateAuthProviderEnv();
+validateOIDCProviderEnv();
 
 const app = express();
 app.use(helmet());
@@ -102,18 +108,14 @@ app.get(
   "/me",
   authenticated,
   async (req: express.Request, res: express.Response) => {
-    const idToken = req.session?.id_token;
-    const { sub, iss, exp, aud, iat, jti, nbf } = jose.decodeJwt(idToken);
-
-    let user;
-    if (iss === "https://accounts.google.com") {
-      user = await prisma.user.findUnique({
-        where: { googleId: sub },
-        select: { picture: true, email: true },
-      });
-    }
-
-    return res.json({ ...user, sub });
+    const sessionUser = getSessionUser(req);
+    return res.json({
+      sub: sessionUser.providerUserId,
+      email: sessionUser.email,
+      picture: sessionUser.picture,
+      provider: sessionUser.provider,
+      oidcLogoutProvider: await oidcAuth.logoutProvider(req),
+    });
   },
 );
 
@@ -149,59 +151,19 @@ app.post(
   Webrtc.CreateTurnActivity,
 );
 
-app.post("/oidc/google", OIDC.Google);
-app.get("/oidc/callback_o", OIDC.Callback);
-app.get("/oidc/callback", (req, res) => {
-  /*
-   * We set the session cookie in the /oidc/google route as a part of 302 redirect to the OIDC login page
-   * When the OIDC provider redirects back to the /oidc/callback route, the session cookie won't be sent as it seen by the browser as a new session,
-   * and SameSite=Lax|Strict doesn't regard it as a same-site request.
-   *
-   * One solution, is to simply to use SameSite=None; Secure. Not nice for CSRF, and safari doesn't like it.
-   * Another solution is to simply return 200 and then redirect with HTML to the /oidc/callback_o route, which will have the session cookie.
-   * We went with the latter, and now we can have SameSite=Strict cookies:
-   * https://stackoverflow.com/questions/42216700/how-can-i-redirect-after-oauth2-with-samesite-strict-and-still-get-my-cookies
-   * */
-  const callbackUrl = req.url.replace("/oidc/callback", "/oidc/callback_o");
-  return res.send(
-    `<html>
-      <head>
-        <meta http-equiv="refresh" content="0; URL='${callbackUrl}'"/>
-        <script>
-          // Initial theme setup
-          document.documentElement.classList.toggle(
-            "dark",
-            localStorage.theme === "dark" ||
-              (!("theme" in localStorage) &&
-                window.matchMedia("(prefers-color-scheme: dark)").matches),
-          );
-
-          // Listen for system theme changes
-          window
-            .matchMedia("(prefers-color-scheme: dark)")
-            .addEventListener("change", ({ matches }) => {
-              if (!("theme" in localStorage)) {
-                // Only auto-switch if user hasn't manually set a theme
-                document.documentElement.classList.toggle("dark", matches);
-              }
-            });
-        </script>
-        <style>
-          body {background-color: #0f172a;}
-        </style>
-      </head>
-      <body></body>
-    </html>`,
-  );
+const oidcAuth = createOIDCAuth();
+app.get("/auth/providers", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  return res.json({ providers: AUTH_PROVIDERS, oidc: publicOIDCProviders() });
 });
+app.post("/auth/oidc/:provider/start", oidcAuth.start);
+app.get("/auth/oidc/:provider/callback", oidcAuth.callback);
+app.get("/auth/oidc/logout-complete", oidcAuth.logoutCallback);
+app.post("/oidc/google", GoogleAuth.Google);
+app.get("/oidc/callback_o", GoogleAuth.Callback);
+app.get("/oidc/callback", GoogleAuth.CallbackBridge);
 
-app.post(
-  "/logout",
-  (req: express.Request, res: express.Response) => {
-    req.session = null;
-    return res.json({ message: "Logged out" });
-  }
-);
+app.post("/logout", oidcAuth.logout);
 
 // Error-handling middleware
 app.use(
@@ -235,3 +197,7 @@ initializeWebRTCSignaling(server);
 
 // Register new R2 releases at the default rollout, now and every 30 minutes.
 scheduleReleaseSync(releaseSync);
+
+// Bounded expiry cleanup; authentication always checks expiry even before sweep.
+const sessionSweep = setInterval(() => { void pruneSessions().catch(() => console.error("Session cleanup temporarily unavailable")); }, 5 * 60_000);
+sessionSweep.unref();

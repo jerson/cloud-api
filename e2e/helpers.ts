@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { DeleteObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { PrismaClient } from "@prisma/client";
 import { inject } from "vitest";
@@ -69,11 +69,7 @@ export async function getRelease(query: Record<string, string>) {
   return { status: response.status, body: await response.json() };
 }
 
-/**
- * A cookie-session cookie pair, signed like the API signs it. Only the
- * WebSocket client route accepts the id_token without asking Google, so the
- * signaling tests double as the check that this signature is right.
- */
+/** A cookie-session cookie pair, signed like the API signs it. */
 export function sessionCookie(session: object, secret = inject("cookieSecret")) {
   const value = Buffer.from(JSON.stringify(session)).toString("base64");
   const signature = createHmac("sha1", secret)
@@ -91,14 +87,39 @@ export function unsignedIdToken(claims: Record<string, unknown>) {
   return `${part({ alg: "RS256", kid: "e2e" })}.${part({ iss: "https://accounts.google.com", exp, ...claims })}.c2ln`;
 }
 
+export const emailFor = (subject: string) => `${subject}@e2e.test`;
+
 export async function createUserWithDevice(
-  googleId: string,
+  subject: string,
   deviceId: string,
   secretToken: string,
 ) {
   await db.user.create({
-    data: { googleId, device: { create: { id: deviceId, secretToken } } },
+    data: {
+      email: emailFor(subject),
+      identities: { create: { provider: "google", providerUserId: subject } },
+      device: { create: { id: deviceId, secretToken } },
+    },
   });
+}
+
+export async function cloudSessionCookie(
+  subject: string,
+  { providerToken, secret }: { providerToken?: string; secret?: string } = {},
+) {
+  const user = await db.user.findUniqueOrThrow({ where: { email: emailFor(subject) } });
+  const sid = randomBytes(32).toString("base64url");
+  await db.cloudSession.create({
+    data: {
+      id: createHash("sha256").update(sid).digest("hex"),
+      userId: user.id,
+      provider: "google",
+      providerUserId: subject,
+      providerToken,
+      expiresAt: new Date(Date.now() + 60_000),
+    },
+  });
+  return sessionCookie({ sid }, secret);
 }
 
 function wsUrl(path: string) {
