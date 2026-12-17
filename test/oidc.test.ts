@@ -2,6 +2,7 @@ import express, { type ErrorRequestHandler } from "express";
 import cookieSession from "cookie-session";
 import { createHash, randomUUID } from "node:crypto";
 import type { Server } from "node:http";
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   afterAll,
@@ -14,7 +15,11 @@ import {
   vi,
 } from "vitest";
 import { createOIDCAuth, oidcReturnTo } from "../src/providers/oidc";
-import { parseOIDCProviders, publicOIDCProviders } from "../src/oidc-config";
+import {
+  parseOIDCProviders,
+  publicOIDCProviders,
+  type OIDCProvider,
+} from "../src/oidc-config";
 import { authenticateSession, getSessionUser } from "../src/session";
 import { prisma } from "../src/db";
 import { HttpError } from "../src/errors";
@@ -30,6 +35,8 @@ let overrides: {
   nonce?: string;
   expired?: boolean;
   wrongSignature?: boolean;
+  kid?: string | null;
+  tokenClaims?: Record<string, unknown>;
 };
 const codes = new Map<string, URLSearchParams>();
 const suffix = randomUUID();
@@ -43,7 +50,16 @@ let tokenType: unknown = "Bearer";
 let userInfoRequests = 0;
 let redirectRequests = 0;
 const accessTokens = new Map<string, Record<string, unknown>>();
-let signingAlgorithm = "RS256";
+const mlDsaSigners = {
+  "ML-DSA-65": ml_dsa65,
+  "ML-DSA-44": ml_dsa44,
+  "ML-DSA-87": ml_dsa87,
+} as const;
+type MLDSAAlgorithm = keyof typeof mlDsaSigners;
+let signingAlgorithm: "RS256" | "EdDSA" | MLDSAAlgorithm = "RS256";
+let advertisedAlgorithms: string[] | undefined;
+let akpChanges: Record<string, unknown>;
+let duplicateAKP: boolean;
 const errors: ErrorRequestHandler = (error, _req, res, _next) => {
   res
     .status(error instanceof HttpError ? error.status : 500)
@@ -100,6 +116,22 @@ beforeAll(async () => {
     use: "sig",
     alg: "EdDSA",
   };
+  const mlDsaKeys = new Map(
+    Object.entries(mlDsaSigners).map(([alg, signer]) => [alg, signer.keygen()]),
+  );
+  const akpJWKs = Array.from(mlDsaKeys, ([alg, { publicKey }]) => ({
+    kty: "AKP",
+    kid: alg,
+    alg,
+    pub: Buffer.from(publicKey).toString("base64url"),
+    use: "sig",
+    key_ops: ["verify"],
+  }));
+  const older65Key = {
+    ...akpJWKs[0],
+    kid: "older-65-key",
+    pub: Buffer.from(ml_dsa65.keygen().publicKey).toString("base64url"),
+  };
   const app = express();
   app.use(express.json());
   app.use(express.urlencoded({ extended: false }));
@@ -129,11 +161,19 @@ beforeAll(async () => {
       jwks_uri: `${base}/jwks`,
       response_types_supported: ["code"],
       subject_types_supported: ["public"],
-      id_token_signing_alg_values_supported: [signingAlgorithm],
+      id_token_signing_alg_values_supported: advertisedAlgorithms ?? [signingAlgorithm],
       token_endpoint_auth_methods_supported: ["client_secret_basic"],
     });
   });
-  app.get("/jwks", (_req, res) => res.json({ keys: [jwk, edJWK] }));
+  app.get("/jwks", (_req, res) => {
+    const keys = akpJWKs.map(key =>
+      key.alg === signingAlgorithm ? { ...key, ...akpChanges } : key,
+    );
+    if (duplicateAKP) keys.push(keys[0]);
+    return res
+      .type("application/jwk-set+json")
+      .json({ keys: [older65Key, ...keys, jwk, edJWK] });
+  });
   app.get("/authorize", (req, res) => {
     const params = new URL(`${base}${req.url}`).searchParams;
     const code = randomUUID();
@@ -155,26 +195,39 @@ beforeAll(async () => {
     ) {
       return res.status(400).json({ error: "invalid_grant" });
     }
-    const token = await new SignJWT({
+    const now = Math.floor(Date.now() / 1000);
+    const payload = {
       ...(includeIDProfile || userInfoMode === "legacy" ? claims : {}),
       sub: params.get("test-subject") ?? claims.sub,
       nonce: overrides.nonce ?? params.get("nonce"),
-    })
-      .setProtectedHeader({
-        alg: signingAlgorithm,
-        kid: signingAlgorithm === "EdDSA" ? "ed-key" : "test-key",
-      })
-      .setIssuer(overrides.issuer ?? issuer)
-      .setAudience(overrides.audience ?? "jetkvm")
-      .setIssuedAt()
-      .setExpirationTime(overrides.expired ? "-1h" : "5m")
-      .sign(
-        overrides.wrongSignature
-          ? wrongSigning.privateKey
-          : signingAlgorithm === "EdDSA"
-            ? edSigning.privateKey
-            : signing.privateKey,
-      );
+      iss: overrides.issuer ?? issuer,
+      aud: overrides.audience ?? "jetkvm",
+      iat: now,
+      exp: now + (overrides.expired ? -3600 : 300),
+      ...overrides.tokenClaims,
+    };
+    const alg = signingAlgorithm;
+    let token: string;
+    if (alg === "RS256" || alg === "EdDSA") {
+      token = await new SignJWT(payload)
+        .setProtectedHeader({ alg, kid: alg === "EdDSA" ? "ed-key" : "test-key" })
+        .sign(
+          overrides.wrongSignature
+            ? wrongSigning.privateKey
+            : alg === "EdDSA"
+              ? edSigning.privateKey
+              : signing.privateKey,
+        );
+    } else {
+      const kid = overrides.kid === null ? undefined : overrides.kid ?? alg;
+      const encode = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString("base64url");
+      const input = `${encode({ alg, kid })}.${encode(payload)}`;
+      const signer = mlDsaSigners[alg];
+      const key = overrides.wrongSignature ? signer.keygen() : mlDsaKeys.get(alg)!;
+      const sig = signer.sign(Buffer.from(input), key.secretKey);
+      token = `${input}.${Buffer.from(sig).toString("base64url")}`;
+    }
     const access = randomUUID();
     accessTokens.set(access, {
       ...claims,
@@ -281,6 +334,9 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   signingAlgorithm = "RS256";
+  advertisedAlgorithms = undefined;
+  akpChanges = {};
+  duplicateAKP = false;
   userInfoMode = "normal";
   logoutMode = "normal";
   userInfoClaims = undefined;
@@ -305,6 +361,140 @@ afterAll(async () => {
   await prisma.device.deleteMany({ where: { userId: { in: ids } } });
   await prisma.user.deleteMany({ where: { id: { in: ids } } });
   await prisma.$disconnect();
+});
+
+async function withSigningConfig(
+  alg: OIDCProvider["idTokenSigningAlg"],
+  check: () => Promise<void>,
+) {
+  const original = auth;
+  auth = createOIDCAuth(
+    [
+      {
+        key: "sso",
+        label: "SSO",
+        issuer,
+        clientId: "jetkvm",
+        clientSecretEnv: "TEST_OIDC_SECRET",
+        idTokenSigningAlg: alg,
+      },
+    ],
+    {
+      API_HOSTNAME: base,
+      APP_HOSTNAME: base,
+      TEST_OIDC_SECRET: "test-secret",
+      NODE_ENV: "development",
+    } as NodeJS.ProcessEnv,
+  );
+  try {
+    await check();
+  } finally {
+    auth = original;
+  }
+}
+
+describe("RFC 9964 OIDC authorization-code login", () => {
+  it.each(["ML-DSA-65", "ML-DSA-44", "ML-DSA-87"] as const)(
+    "verifies %s with its configured algorithm and kid from a mixed JWKS",
+    async alg => {
+      signingAlgorithm = alg;
+      advertisedAlgorithms = ["RS256", "EdDSA", ...Object.keys(mlDsaSigners)];
+      await withSigningConfig(alg, async () => {
+        expect((await finish(await start())).status).toBe(302);
+        expect(userInfoRequests).toBe(1);
+      });
+    },
+  );
+
+  it("can discover ML-DSA without an explicit configuration", async () => {
+    signingAlgorithm = "ML-DSA-65";
+    advertisedAlgorithms = Object.keys(mlDsaSigners);
+    await withSigningConfig(undefined, async () => {
+      expect((await finish(await start())).status).toBe(302);
+    });
+  });
+
+  it("rejects a configured algorithm that discovery does not advertise", async () => {
+    await withSigningConfig("ML-DSA-65", async () => {
+      expect((await start()).response.status).not.toBe(302);
+    });
+  });
+
+  it("does not fall back to RS256 if the provider sends it instead of the pinned algorithm", async () => {
+    advertisedAlgorithms = ["RS256", "ML-DSA-65"];
+    await withSigningConfig("ML-DSA-65", async () => {
+      expect((await finish(await start())).status).toBe(401);
+      expect(userInfoRequests).toBe(0);
+    });
+  });
+
+  it("rejects a code response with a mismatched authorization issuer", async () => {
+    signingAlgorithm = "ML-DSA-65";
+    await withSigningConfig(signingAlgorithm, async () => {
+      const attempt = await start();
+      const callback = new URL(attempt.callback);
+      const code = callback.searchParams.get("code")!;
+      callback.searchParams.set("iss", "https://other-issuer.example");
+      expect((await finish({ ...attempt, callback: callback.href })).status).toBe(401);
+      expect(codes.delete(code)).toBe(true); // Rejected before exchanging the code.
+    });
+  });
+
+  it.each([
+    { wrongSignature: true },
+    { kid: "no-such-key" },
+    { kid: null },
+    { kid: "ML-DSA-44" },
+    { nonce: "wrong-nonce" },
+    { issuer: "https://other-issuer.example" },
+    { audience: "wrong-audience" },
+    { expired: true },
+    { tokenClaims: { iat: undefined } },
+    { tokenClaims: { aud: ["jetkvm", "other"], azp: "other" } },
+  ])("rejects invalid ML-DSA token %j before UserInfo", async changes => {
+    signingAlgorithm = "ML-DSA-65";
+    overrides = changes;
+    await withSigningConfig(signingAlgorithm, async () => {
+      expect((await finish(await start())).status).toBe(401);
+      expect(userInfoRequests).toBe(0);
+    });
+  });
+
+  it.each([
+    { kty: "OKP" },
+    { alg: undefined },
+    { pub: "aGVsbG8=" },
+    { pub: "aGVsbG8" },
+    { use: "enc" },
+    { key_ops: ["sign"] },
+    { priv: "not-public" },
+  ])("rejects a matching ML-DSA key with invalid properties %j", async changes => {
+    signingAlgorithm = "ML-DSA-65";
+    akpChanges = changes;
+    await withSigningConfig(signingAlgorithm, async () => {
+      expect((await finish(await start())).status).toBe(401);
+      expect(userInfoRequests).toBe(0);
+    });
+  });
+
+  it("rejects ambiguous matching keys", async () => {
+    signingAlgorithm = "ML-DSA-65";
+    duplicateAKP = true;
+    await withSigningConfig(signingAlgorithm, async () => {
+      expect((await finish(await start())).status).toBe(401);
+    });
+  });
+
+  it("preserves RS256 discovery priority and allows an explicit EdDSA pin with the same mixed JWKS", async () => {
+    advertisedAlgorithms = ["RS256", "EdDSA", ...Object.keys(mlDsaSigners)];
+    await withSigningConfig(undefined, async () => {
+      expect((await finish(await start())).status).toBe(302);
+    });
+    signingAlgorithm = "EdDSA";
+    await withSigningConfig("EdDSA", async () => {
+      expect((await finish(await start())).status).toBe(302);
+    });
+  });
 });
 
 describe("generic OIDC authorization-code login", () => {

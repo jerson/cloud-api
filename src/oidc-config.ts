@@ -1,6 +1,22 @@
 import { openSync, readSync, closeSync } from "node:fs";
 import { posix } from "node:path";
 
+export const OIDC_ID_TOKEN_ALGORITHMS = [
+  "RS256",
+  "PS256",
+  "ES256",
+  "EdDSA",
+  "RS384",
+  "PS384",
+  "ES384",
+  "RS512",
+  "PS512",
+  "ES512",
+  "ML-DSA-65",
+  "ML-DSA-44",
+  "ML-DSA-87",
+] as const;
+
 export interface OIDCProvider {
   key: string;
   label: string;
@@ -8,6 +24,7 @@ export interface OIDCProvider {
   issuer: string;
   clientId: string;
   clientSecretEnv: string;
+  idTokenSigningAlg?: (typeof OIDC_ID_TOKEN_ALGORITHMS)[number];
   requireVerifiedEmail?: boolean;
   logoutReturn?: boolean;
 }
@@ -91,6 +108,7 @@ export function parseOIDCProviders(
     "issuer",
     "clientId",
     "clientSecretEnv",
+    "idTokenSigningAlg",
     "requireVerifiedEmail",
     "logoutReturn",
   ];
@@ -118,6 +136,8 @@ export function parseOIDCProviders(
       !p.clientId.trim() ||
       typeof p.clientSecretEnv !== "string" ||
       !/^[A-Za-z_][A-Za-z0-9_]*$/.test(p.clientSecretEnv) ||
+      (p.idTokenSigningAlg !== undefined &&
+        !OIDC_ID_TOKEN_ALGORITHMS.includes(p.idTokenSigningAlg)) ||
       (p.icon !== undefined && (typeof p.icon !== "string" || !validOIDCIcon(p.icon))) ||
       (p.requireVerifiedEmail !== undefined &&
         typeof p.requireVerifiedEmail !== "boolean") ||

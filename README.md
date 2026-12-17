@@ -165,8 +165,22 @@ setting it to `false` explicitly trusts that provider's email authority for
 provisioning and automatic email-based linking, as in Mycalidraw's Authentik setup.
 The `ALLOWED_IDENTITIES` allowlist applies to OIDC too.
 
-The client selects an advertised asymmetric ID-token signing algorithm, including
-EdDSA and RS256. Unsigned and shared secret ID tokens are not accepted.
+Set `"idTokenSigningAlg": "ML-DSA-65"` in a provider entry to pin that provider's
+ID-token signing algorithm. `ML-DSA-44`, `ML-DSA-87`, `RS256`, `EdDSA`, and the
+other supported RSA and ECDSA algorithms can also be pinned. The provider's
+discovery document must advertise the pinned algorithm and the JetKVM client
+registration at the provider must use it. If the field is omitted, the app
+keeps its existing preference order for advertised algorithms, with ML-DSA as
+a fallback (`ML-DSA-65`, then `ML-DSA-44`, then `ML-DSA-87`). Unsigned and
+shared-secret ID tokens are not accepted.
+
+For [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) ML-DSA tokens, the
+protected token header must include a `kid`. The discovered JWKS must publish
+a matching public key with `kty: "AKP"`, the same `alg`, and the base64url public
+key in `pub`. The JWKS can also contain RSA and EdDSA keys. ML-DSA applies to ID
+tokens returned by the token endpoint in the authorization-code flow; it does
+not change UserInfo validation. The optional OIDC `at_hash` check is not performed
+for ML-DSA because RFC 9964 does not define a hash mapping for it.
 
 Set these environment variables through your protected environment or secret
 manager; the JSON contains only the name of the secret variable:
